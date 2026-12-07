@@ -88,6 +88,31 @@ impl Run {
     }
 }
 
+/// The target a wiki link names: `[[Garden plan]]` → `Garden plan`. `None` when the text is not a
+/// wiki link or names nothing.
+pub fn wiki_target(link: &str) -> Option<&str> {
+    let inner = link.strip_prefix("[[")?.strip_suffix("]]")?.trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner)
+    }
+}
+
+/// The link carried by the run a character offset lands in. Links are properties of runs, not markup,
+/// so a click is resolved by asking which run holds the character under the pointer.
+pub fn link_at(runs: &[Run], index: usize) -> Option<&str> {
+    let mut at = 0usize;
+    for r in runs {
+        let n = r.text.chars().count();
+        if index < at + n {
+            return r.a.link.as_deref();
+        }
+        at += n;
+    }
+    None
+}
+
 /// A reversible crop: the part of a picture that is shown, as fractions of the source (0..1 each).
 ///
 /// The file in `assets/` is never rewritten — a crop is four numbers on the image line, so it can be
@@ -1604,6 +1629,47 @@ fn block_words(b: &Block) -> String {
         .map(|r| r.text.as_str())
         .collect();
     joined.trim().to_string()
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    fn run(text: &str, link: Option<&str>) -> Run {
+        Run {
+            text: text.to_string(),
+            a: Attrs {
+                link: link.map(str::to_string),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A click is resolved by the character the pointer lands on: the run holding it says which
+    /// link, if any. The offsets are characters, not bytes, because a note is Unicode.
+    #[test]
+    fn a_character_offset_finds_the_link_it_sits_in() {
+        let runs = vec![
+            run("see ", None),
+            run("Garden plan", Some("[[Garden plan]]")),
+            run(" and more", None),
+        ];
+        assert_eq!(link_at(&runs, 0), None);
+        assert_eq!(link_at(&runs, 4), Some("[[Garden plan]]"));
+        assert_eq!(link_at(&runs, 14), Some("[[Garden plan]]"));
+        assert_eq!(link_at(&runs, 15), None);
+        // past the end is not a panic
+        assert_eq!(link_at(&runs, 999), None);
+    }
+
+    #[test]
+    fn wiki_targets_are_trimmed_and_never_empty() {
+        assert_eq!(wiki_target("[[ Garden plan ]]"), Some("Garden plan"));
+        assert_eq!(wiki_target("[[x]]"), Some("x"));
+        assert_eq!(wiki_target("[[  ]]"), None);
+        assert_eq!(wiki_target("[[unclosed"), None);
+        assert_eq!(wiki_target("https://example.com"), None);
+    }
 }
 
 #[cfg(test)]

@@ -80,6 +80,11 @@ NOTECRAFT_VAULT=~/Sync/Notes notecraft
 - **Tasks view** (`Ctrl+T`): every open checkbox in the vault, filtered by due/overdue/today/tag,
   tickable in place. Due dates (`@due(2026-10-24)`) show as chips.
 - **Tags view**: a tag cloud over the whole vault, with counts.
+- **Wiki links** — write `[[Page title]]` in a note and it becomes a link to that page anywhere in
+  the vault, matched on the title (any case). Click it in read mode, or `Ctrl`-click it in the editor,
+  to open the page; a link that names no page says so in the status bar instead of doing nothing.
+  Every page's foot lists the pages that link to it (**Linked from**), each row a click away — so the
+  vault reads as a web of notes rather than a set of files, with no database to keep in step.
 - **One search** (`Ctrl+K` or `Ctrl+F`): pages, tags and commands in a single row, matching words
   highlighted. `F3` / `Shift+F3` step through the remaining matches in the open page, with a count
   in the status bar.
@@ -122,6 +127,7 @@ NOTECRAFT_VAULT=~/Sync/Notes notecraft
 | `Ctrl+T` / `Ctrl+Shift+T` | tasks view / cycle theme |
 | `Ctrl+E` | read mode ⇄ edit |
 | `Ctrl+F` | search (the same box as `Ctrl+K`) |
+| `Ctrl`+click | open the link under the pointer (a `[[page]]`, an attachment, or a web address) |
 | `F3` / `Shift+F3` | next / previous match in the open page |
 | `Ctrl+S` | save now (it also autosaves) |
 | `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) | undo / redo |

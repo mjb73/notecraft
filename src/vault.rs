@@ -173,6 +173,47 @@ pub fn extract_tags(body: &str) -> Vec<String> {
     out
 }
 
+/// The targets of every `[[wiki link]]` in a body, in the order they are written. Fenced code and
+/// inline code spans are skipped: a snippet that shows link syntax is not a link.
+pub fn wiki_links(body: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let mut from = 0usize;
+        while let Some(at) = line[from..].find("[[") {
+            let at = from + at;
+            let after = &line[at + 2..];
+            let Some(end) = after.find("]]") else {
+                break;
+            };
+            let span = &after[..end];
+            // an odd number of backticks before the link means it sits inside a code span
+            let in_code = line[..at].bytes().filter(|b| *b == b'`').count() % 2 == 1;
+            let target = span.trim();
+            if !in_code && !target.is_empty() && !target.contains("[[") {
+                out.push(target.to_string());
+            }
+            from = at + 2 + end + 2;
+        }
+    }
+    out
+}
+
+/// A link target with any `.md` taken off and the words trimmed.
+fn link_target(link: &str) -> Option<String> {
+    let t = link.trim();
+    let t = t.strip_suffix(".md").unwrap_or(t).trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
 /// One image reference in a page body, in either supported form:
 /// `![alt](path)` or a sized `<img src="path" alt="alt" width="320">`.
 #[derive(Clone, Debug, PartialEq)]
@@ -733,6 +774,42 @@ impl Vault {
 
     pub fn page_index(&self, path: &Path) -> Option<usize> {
         self.pages.iter().position(|p| p.path == path)
+    }
+
+    /// The page a wiki link names, matched on its title (case-insensitive, `.md` ignored). The first
+    /// in vault order wins when two pages share a title.
+    pub fn page_by_title(&self, title: &str) -> Option<usize> {
+        let want = title.trim();
+        let want = want.strip_suffix(".md").unwrap_or(want).trim();
+        if want.is_empty() {
+            return None;
+        }
+        let want = want.to_lowercase();
+        self.pages
+            .iter()
+            .position(|p| p.title.trim().to_lowercase() == want)
+    }
+
+    /// The pages that link to `title`, in vault order — the other half of a wiki link. A page that
+    /// links to itself is listed too: the link is real, and hiding it would make the count disagree
+    /// with what a click through the vault shows.
+    pub fn backlinks(&self, title: &str) -> Vec<usize> {
+        let want = title.trim().to_lowercase();
+        if want.is_empty() {
+            return Vec::new();
+        }
+        self.pages
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                !p.unreadable
+                    && wiki_links(&p.body)
+                        .iter()
+                        .filter_map(|l| link_target(l))
+                        .any(|t| t.to_lowercase() == want)
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 
     pub fn notebook(&self, name: &str) -> Option<&Notebook> {
@@ -1604,6 +1681,40 @@ mod search_tests {
         let chars: Vec<char> = hits[0].snippet.chars().collect();
         let (a, b) = hits[0].mark.unwrap();
         assert_eq!(chars[a..b].iter().collect::<String>(), "19 Oct 2026");
+    }
+
+    #[test]
+    fn a_wiki_link_finds_its_page_whatever_the_case() {
+        let v = vault_with(&[
+            ("garden plan.md", "seed order\n"),
+            ("index.md", "see [[Garden Plan]] and nothing else\n"),
+        ]);
+        assert_eq!(v.page_by_title("garden plan"), Some(0));
+        assert_eq!(v.page_by_title("  Garden Plan.md "), Some(0));
+        assert_eq!(v.page_by_title("no such page"), None);
+        // an empty target is never a page, even if a page has no title at all
+        assert_eq!(v.page_by_title("   "), None);
+    }
+
+    #[test]
+    fn backlinks_are_the_pages_that_name_this_one() {
+        let v = vault_with(&[
+            ("compost.md", "turn the heap\n"),
+            ("index.md", "read [[compost]] before spring\n"),
+            ("log.md", "the compost heap was cold; see [[compost.md]] and [[compost]] again\n"),
+        ]);
+        assert_eq!(v.backlinks("compost"), vec![1, 2]);
+        // the link is matched as a target, not as a substring of the body
+        assert!(v.backlinks("heap").is_empty());
+        assert!(v.backlinks("COMPOST").len() == 2, "titles match regardless of case");
+    }
+
+    #[test]
+    fn link_syntax_in_code_is_not_a_link() {
+        assert_eq!(
+            wiki_links("a [[Real]]\n```\n[[not a link]]\n```\n`[[also not]]`\n"),
+            vec!["Real".to_string()]
+        );
     }
 
     #[test]

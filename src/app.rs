@@ -536,6 +536,14 @@ pub struct NoteCraft {
     /// The block and the words to focus and mark on the *next* frame: a click hands focus back at the
     /// end of its own frame, so claiming it in that frame is lost.
     pending_land: Option<(usize, (usize, usize))>,
+    /// Pages that name the open page in a `[[link]]`, in vault order, and the key they were found
+    /// for (vault generation + the open page's title). Computed once per open page rather than every
+    /// frame: the search is over every body on disk.
+    backlinks: Vec<usize>,
+    backlinks_key: Option<(u64, String)>,
+    /// A page that a click on a `[[link]]` or a backlink asked for. It is opened after the frame:
+    /// swapping the document while the note is being laid out would draw one page inside another.
+    pending_page: Option<PathBuf>,
     /// What KDE says about the keyboard layout (which ones exist, which is live). KWin owns the
     /// keymap — the status bar's toggle switches *its* layout, so this is re-read on a timer and
     /// whenever the window comes back, and is never written into state.json.
@@ -1730,6 +1738,9 @@ impl NoteCraft {
             view_line: None,
             caption_rows: Vec::new(),
             pending_land: None,
+            backlinks: Vec::new(),
+            backlinks_key: None,
+            pending_page: None,
             keylayout: keylayout::query(),
             x11_layout: None,
             want_x11: None,
@@ -5049,6 +5060,7 @@ impl NoteCraft {
             return;
         };
         let _ = path;
+        self.refresh_backlinks();
         let mut area = egui::ScrollArea::vertical()
             .id_salt("page_scroll")
             .auto_shrink([false, false])
@@ -5156,6 +5168,8 @@ impl NoteCraft {
                     self.edit_doc(ui);
                 }
 
+                self.backlinks_block(ui);
+
                 ui.add_space(20.0);
                     });
                 });
@@ -5178,6 +5192,90 @@ impl NoteCraft {
             .unwrap_or(0);
         self.view_line = (total > 0).then_some((first + 1, total));
         self.note_rail(ui, out.inner_rect, out.content_size.y, out.state.offset.y);
+        // A link or a backlink clicked this frame is opened now that the note is done drawing.
+        if let Some(p) = self.pending_page.take() {
+            self.open_page(&p, false);
+        }
+    }
+
+    /// Recompute the backlinks when the vault or the open page changed. Every body is read, so it is
+    /// done once per page rather than once per frame — the same rule `find_cache` follows.
+    fn refresh_backlinks(&mut self) {
+        let Some(path) = self.page.clone() else {
+            self.backlinks.clear();
+            self.backlinks_key = None;
+            return;
+        };
+        let title = self
+            .vault
+            .page_index(&path)
+            .map(|i| self.vault.pages[i].title.clone())
+            .unwrap_or_else(|| self.title.trim().to_string());
+        let key = (self.vault.generation, title.clone());
+        if self.backlinks_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.backlinks = self.vault.backlinks(&title);
+        self.backlinks_key = Some(key);
+    }
+
+    /// The foot of the note: the pages that name this one in a `[[link]]`. Drawn in both modes, in
+    /// the note's own face, under a rule — it is part of what the page means, not chrome.
+    fn backlinks_block(&mut self, ui: &mut egui::Ui) {
+        let t = self.theme;
+        let rows: Vec<(PathBuf, String, String, String)> = self
+            .backlinks
+            .iter()
+            .filter_map(|i| self.vault.pages.get(*i))
+            .map(|p| {
+                (
+                    p.path.clone(),
+                    p.title.clone(),
+                    p.notebook.clone(),
+                    p.section.clone(),
+                )
+            })
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        ui.add_space(26.0);
+        let rule = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(Vec2::new(rule, 1.0), Sense::hover());
+        ui.painter().rect_filled(r, CornerRadius::ZERO, t.border);
+        ui.add_space(6.0);
+        let head = if rows.len() == 1 {
+            "Linked from".to_string()
+        } else {
+            format!("Linked from · {}", rows.len())
+        };
+        theme::section_label(ui, &head, &t);
+        let size = 14.0 * self.note_text.scale();
+        for (path, title, nb, sec) in rows {
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(&title)
+                            .family(theme::note_fam(theme::F_REG))
+                            .size(size)
+                            .color(t.accent2),
+                    )
+                    .sense(Sense::click()),
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    self.pending_page = Some(path);
+                }
+                ui.label(
+                    RichText::new(format!("{nb} / {sec}"))
+                        .family(theme::fam(theme::F_MONO))
+                        .size(10.5)
+                        .color(t.faint),
+                );
+            });
+        }
     }
 
     /// The row under the title: the note's tags, when it was made and last saved, and Undo/Redo. Its
@@ -6928,6 +7026,16 @@ impl NoteCraft {
                         pick_at = Some(rect.left_bottom() + Vec2::new(0.0, 2.0));
                     }
                     chip.on_hover_text("set this task's due date");
+                }
+                // Ctrl+click opens a link (a plain click belongs to the caret). The click has just
+                // placed the caret, so the character under the pointer is the one to ask about.
+                if out.response.clicked() && ui.input(|i| i.modifiers.command) {
+                    if let Some(p) = out.response.interact_pointer_pos() {
+                        let cur = out.galley.cursor_from_pos(p - out.galley_pos);
+                        if let Some(link) = doc::link_at(&runs, cur.index) {
+                            open_link = Some(link.to_string());
+                        }
+                    }
                 }
                 // the lines this menu will act on: the marking when it covers this block, otherwise
                 // this block alone — and, for each of them, the exact words it covers
@@ -8927,7 +9035,18 @@ impl NoteCraft {
     /// application) or a web address (opened in the browser).
     fn open_link(&mut self, link: &str) {
         if link.starts_with("[[") {
-            self.flash("wiki links have no page to open yet");
+            let Some(target) = doc::wiki_target(link) else {
+                self.flash("that link names no page");
+                return;
+            };
+            match self.vault.page_by_title(target) {
+                Some(i) => {
+                    let path = self.vault.pages[i].path.clone();
+                    self.open_page(&path, false);
+                }
+                // a dead link is said out loud, not silently ignored: the fix is one shortcut away
+                None => self.flash(format!("no page called \"{target}\" — Ctrl+N starts one")),
+            }
             return;
         }
         if link.starts_with("http://")
@@ -9318,14 +9437,26 @@ impl NoteCraft {
                                 t.bg,
                             );
                         }
-                        // An attachment (or a lone web link) opens on a click. Words around a
-                        // link are not a target: `sole_link` has already said no.
-                        if let Some(link) = &link {
+                        // Any link under the pointer opens on a click: the pointer's position says
+                        // which character it is over, and the character's run says which link. This
+                        // covers a `[[page]]` written in a sentence as well as a lone attachment.
+                        // (`sole_link` above still decides the whole-line attachment style.)
+                        if runs.iter().any(|r| r.a.link.is_some()) {
                             let hit = resp
                                 .interact(Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if hit.clicked() {
-                                open_links.push(link.clone());
+                                .on_hover_cursor(egui::CursorIcon::Default);
+                            let under = ui
+                                .input(|i| i.pointer.hover_pos())
+                                .filter(|p| resp.rect.contains(*p))
+                                .and_then(|p| {
+                                    let cur = galley.cursor_from_pos(p - resp.rect.min);
+                                    doc::link_at(&runs, cur.index)
+                                });
+                            if let Some(link) = under {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                if hit.clicked() {
+                                    open_links.push(link.to_string());
+                                }
                             }
                         }
                     });
