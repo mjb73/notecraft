@@ -537,10 +537,14 @@ pub struct NoteCraft {
     /// end of its own frame, so claiming it in that frame is lost.
     pending_land: Option<(usize, (usize, usize))>,
     /// Pages that name the open page in a `[[link]]`, in vault order, and the key they were found
-    /// for (vault generation + the open page's title). Computed once per open page rather than every
-    /// frame: the search is over every body on disk.
+    /// for (vault generation, save counter and the open page's title). Computed once per open page
+    /// rather than every frame: the search is over every body on disk.
     backlinks: Vec<usize>,
-    backlinks_key: Option<(u64, String)>,
+    backlinks_key: Option<(u64, u64, String)>,
+    /// Bumped by every successful save. A save refreshes the page it wrote in the vault index, which
+    /// is exactly what a backlink scan needs to see; the vault's own `generation` only moves on a
+    /// full rescan, so it cannot be the only half of the key.
+    save_seq: u64,
     /// A page that a click on a `[[link]]` or a backlink asked for. It is opened after the frame:
     /// swapping the document while the note is being laid out would draw one page inside another.
     pending_page: Option<PathBuf>,
@@ -1740,6 +1744,7 @@ impl NoteCraft {
             pending_land: None,
             backlinks: Vec::new(),
             backlinks_key: None,
+            save_seq: 0,
             pending_page: None,
             keylayout: keylayout::query(),
             x11_layout: None,
@@ -1911,6 +1916,8 @@ impl NoteCraft {
             wrote_doc = false;
             self.flash(format!("document save failed: {e}"));
         }
+        // the words on disk changed: anything cached *about* the pages (the backlink scan) is stale
+        self.save_seq = self.save_seq.wrapping_add(1);
         // keep the file name in step with the title
         let want = format!("{}.md", vault::sanitize(&self.title));
         let mut path = path;
@@ -5164,11 +5171,11 @@ impl NoteCraft {
 
                 if self.read_mode {
                     self.read_body(ui);
+                    self.backlinks_block(ui);
                 } else {
+                    // edit_doc draws the block itself, at the foot of the note
                     self.edit_doc(ui);
                 }
-
-                self.backlinks_block(ui);
 
                 ui.add_space(20.0);
                     });
@@ -5211,7 +5218,7 @@ impl NoteCraft {
             .page_index(&path)
             .map(|i| self.vault.pages[i].title.clone())
             .unwrap_or_else(|| self.title.trim().to_string());
-        let key = (self.vault.generation, title.clone());
+        let key = (self.vault.generation, self.save_seq, title.clone());
         if self.backlinks_key.as_ref() == Some(&key) {
             return;
         }
@@ -7390,6 +7397,11 @@ impl NoteCraft {
                     self.snapshot_typing();
                     // fit the existing properties to what was typed: typing inside bold stays bold
                     self.doc.blocks[i].runs = doc::remap_runs(&job_runs, &old, &buf);
+                    // …and a `[[Page]]` that has just been finished becomes a link, the only
+                    // markup the editor reads as it is typed (see `doc::linkify_wiki`)
+                    if kind != doc::Kind::Code {
+                        doc::linkify_wiki(&mut self.doc.blocks[i].runs);
+                    }
                     if buf.contains('\n') {
                         // Enter (or a pasted chunk with line breaks) divides the block — one block
                         // per line, the newline belonging to no block. The edit is applied after
@@ -7600,6 +7612,7 @@ impl NoteCraft {
             }
         }
         // this frame's line map, for the status bar and the rail (they draw after the note)
+        self.backlinks_block(ui);
         self.block_tops = tops;
         self.heading_tops = heads;
         self.caption_rows = rows;
@@ -8246,10 +8259,16 @@ impl NoteCraft {
         let tail = old.chars().count() - at;
         let mut pieces = pieces.into_iter();
         self.doc.blocks[i].runs = pieces.next().unwrap_or_default();
+        if kind != doc::Kind::Code {
+            doc::linkify_wiki(&mut self.doc.blocks[i].runs);
+        }
         let (mut next, mut last) = (i + 1, i);
         for p in pieces {
             let mut b = doc::Block::new(kind);
             b.runs = p;
+            if kind != doc::Kind::Code {
+                doc::linkify_wiki(&mut b.runs);
+            }
             self.doc.blocks.insert(next, b);
             last = next;
             next += 1;

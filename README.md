@@ -81,7 +81,9 @@ NOTECRAFT_VAULT=~/Sync/Notes notecraft
   tickable in place. Due dates (`@due(2026-10-24)`) show as chips.
 - **Tags view**: a tag cloud over the whole vault, with counts.
 - **Wiki links** — write `[[Page title]]` in a note and it becomes a link to that page anywhere in
-  the vault, matched on the title (any case). Click it in read mode, or `Ctrl`-click it in the editor,
+  the vault, matched on the title (any case). Type the closing `]]` and the brackets are consumed —
+  the title stays behind as a real link, in the note's own colour. Click it in read mode, or
+  `Ctrl`-click it in the editor,
   to open the page; a link that names no page says so in the status bar instead of doing nothing.
   Every page's foot lists the pages that link to it (**Linked from**), each row a click away — so the
   vault reads as a web of notes rather than a set of files, with no database to keep in step.

@@ -113,8 +113,138 @@ pub fn link_at(runs: &[Run], index: usize) -> Option<&str> {
     None
 }
 
-/// A reversible crop: the part of a picture that is shown, as fractions of the source (0..1 each).
+/// The span of `[[…]]` in a block's words, as char offsets: the brackets, and the title inside them.
+/// Empty titles and spans with a nested `[[` are not links; neither is anything in a code run (the
+/// caller checks the run's own attributes).
+fn wiki_spans(chars: &[char]) -> Vec<(usize, usize, usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < chars.len() {
+        if chars[i] != '[' || chars[i + 1] != '[' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 2;
+        let mut close = None;
+        while j + 1 < chars.len() {
+            if chars[j] == ']' && chars[j + 1] == ']' {
+                close = Some(j);
+                break;
+            }
+            if chars[j] == '[' && chars[j + 1] == '[' {
+                break; // a nested opener means the first pair was not a link
+            }
+            j += 1;
+        }
+        match close {
+            Some(j) => {
+                let (mut ts, mut te) = (i + 2, j);
+                while ts < te && chars[ts].is_whitespace() {
+                    ts += 1;
+                }
+                while te > ts && chars[te - 1].is_whitespace() {
+                    te -= 1;
+                }
+                if ts < te && !chars[ts..te].contains(&'\n') {
+                    out.push((i, j + 2, ts, te));
+                    i = j + 2;
+                    continue;
+                }
+                i = j + 2;
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+fn attrs_at(runs: &[Run], at: usize) -> Attrs {
+    let mut n = 0usize;
+    for r in runs {
+        n += r.text.chars().count();
+        if at < n {
+            return r.a.clone();
+        }
+    }
+    Attrs::default()
+}
+
+/// Copy characters `[from, to)` out of the runs, keeping each character's properties, merging runs
+/// whose properties agree (`remap_runs` does the same, so the run list stays tidy).
+fn push_chars(out: &mut Vec<Run>, runs: &[Run], chars: &[char], from: usize, to: usize) {
+    let mut at = 0usize;
+    for r in runs {
+        let n = r.text.chars().count();
+        let (rs, re) = (at, at + n);
+        at = re;
+        if re <= from || rs >= to {
+            continue;
+        }
+        let a = from.max(rs);
+        let b = to.min(re);
+        let text: String = chars[a..b].iter().collect();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.a == r.a {
+                last.text.push_str(&text);
+                continue;
+            }
+        }
+        out.push(Run {
+            text,
+            a: r.a.clone(),
+        });
+    }
+}
+
+/// Turn every complete `[[Title]]` in a block's words into a link run: the brackets are consumed and
+/// the run's label becomes the title, which is exactly how `to_markdown` writes it back. This is what
+/// makes the syntax *work* when it is typed or pasted — the editor is a document editor, so there is
+/// no markup being parsed as you type; this one pass is the exception, and it only rewrites a span
+/// that is already complete. A code run is left alone (a snippet is not a link).
 ///
+/// Returns `true` when the runs changed.
+pub fn linkify_wiki(runs: &mut Vec<Run>) -> bool {
+    let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+    let chars: Vec<char> = text.chars().collect();
+    let spans = wiki_spans(&chars);
+    if spans.is_empty() {
+        return false;
+    }
+    let mut out: Vec<Run> = Vec::new();
+    let mut at = 0usize;
+    let mut changed = false;
+    for (s, e, ts, te) in spans {
+        push_chars(&mut out, runs, &chars, at, s);
+        let mut a = attrs_at(runs, s);
+        if a.code {
+            // inline code that happens to contain the syntax stays a snippet
+            push_chars(&mut out, runs, &chars, s, e);
+        } else {
+            let title: String = chars[ts..te].iter().collect();
+            a.link = Some(format!("[[{title}]]"));
+            out.push(Run { text: title, a });
+            changed = true;
+        }
+        at = e;
+    }
+    if !changed {
+        return false;
+    }
+    push_chars(&mut out, runs, &chars, at, chars.len());
+    // A link that ends the line must not swallow what is typed after it: inserted text takes the
+    // properties of the run it lands in, and the caret sits at the end of the link run. An empty
+    // plain run is where that text lands instead (remap_runs reads it as a run of its own).
+    if out.last().map(|r| r.a.link.is_some()).unwrap_or(false) {
+        out.push(Run::plain(""));
+    }
+    *runs = out;
+    true
+}
+
+/// A reversible crop: the part of a picture that is shown, as fractions of the source (0..1 each).
 /// The file in `assets/` is never rewritten — a crop is four numbers on the image line, so it can be
 /// adjusted again or taken off completely and the whole picture is still there. Fractions rather than
 /// pixels so the crop survives the picture being replaced by a different resolution (an annotation, a
@@ -1669,6 +1799,86 @@ mod link_tests {
         assert_eq!(wiki_target("[[  ]]"), None);
         assert_eq!(wiki_target("[[unclosed"), None);
         assert_eq!(wiki_target("https://example.com"), None);
+    }
+
+    fn text_of(runs: &[Run]) -> String {
+        runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    /// Typing the syntax is how a link is made: the brackets are consumed, the label is the title,
+    /// and the words around it keep their own properties.
+    #[test]
+    fn a_finished_wiki_link_becomes_one_link_run() {
+        let mut runs = vec![
+            run("see ", None),
+            run("[[Garden plan]]", None),
+            run(" and more", None),
+        ];
+        assert!(linkify_wiki(&mut runs));
+        assert_eq!(text_of(&runs), "see Garden plan and more");
+        assert_eq!(runs[0].a.link, None);
+        assert_eq!(runs[1].text, "Garden plan");
+        assert_eq!(runs[1].a.link.as_deref(), Some("[[Garden plan]]"));
+        assert_eq!(runs[2].a.link, None);
+        // already converted: a second pass changes nothing, so it can run on every keystroke
+        assert!(!linkify_wiki(&mut runs));
+    }
+
+    #[test]
+    fn the_syntax_is_trimmed_and_multiple_links_all_convert() {
+        let mut runs = vec![run("see [[ Garden plan ]] and [[compost]]", None)];
+        assert!(linkify_wiki(&mut runs));
+        assert_eq!(text_of(&runs), "see Garden plan and compost");
+        let links: Vec<_> = runs.iter().filter_map(|r| r.a.link.as_deref()).collect();
+        assert_eq!(links, vec!["[[Garden plan]]", "[[compost]]"]);
+    }
+
+    #[test]
+    fn unfinished_or_coded_links_are_left_alone() {
+        // no closing pair: the words are being typed, not linked yet
+        let mut runs = vec![run("see [[compost", None)];
+        assert!(!linkify_wiki(&mut runs));
+        assert_eq!(text_of(&runs), "see [[compost");
+        // an inline code span is a snippet, never a link
+        let mut runs = vec![Run {
+            text: "`[[compost]]`".to_string(),
+            a: Attrs {
+                code: true,
+                ..Default::default()
+            },
+        }];
+        assert!(!linkify_wiki(&mut runs));
+        // empty title
+        let mut runs = vec![run("[[   ]]", None)];
+        assert!(!linkify_wiki(&mut runs));
+    }
+
+    #[test]
+    fn a_link_keeps_the_mark_it_was_typed_inside() {
+        let mut runs = vec![run("note ", None), Run {
+            text: "[[compost]]".to_string(),
+            a: Attrs {
+                bold: true,
+                ..Default::default()
+            },
+        }];
+        assert!(linkify_wiki(&mut runs));
+        let link = runs.iter().find(|r| r.a.link.is_some()).unwrap();
+        assert_eq!(link.text, "compost");
+        assert!(link.a.bold, "the link is still bold: properties are orthogonal");
+    }
+
+    /// The words typed after a finished link are not part of it: the editor hands inserted text the
+    /// properties of the run it lands in, and the caret is at the end of the link run.
+    #[test]
+    fn typing_after_a_link_stays_plain_text() {
+        let mut runs = vec![run("[[compost]]", None)];
+        assert!(linkify_wiki(&mut runs));
+        let runs = remap_runs(&runs, "compost", "compost now");
+        let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(text, "compost now");
+        let link = runs.iter().find(|r| r.a.link.is_some()).unwrap();
+        assert_eq!(link.text, "compost", "the link is the title, not the words after it");
     }
 }
 
