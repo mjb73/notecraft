@@ -70,7 +70,7 @@ NOTECRAFT_VAULT=~/Sync/Notes notecraft
   points the check at another address, for testing.)
 - **Notebooks → chapters → pages**, with drag-free reordering, rename, duplicate, and a trash you
   can restore from. The page column has two shapes: **Chapters** (the default — the chapter list, then
-  the pages of the ticked one) and **All pages** (every page in the vault in one flat list, sorted by
+  the pages of the ticked one) and **All pages** (every page in the ticked notebook in one flat list, sorted by
   name A–Z/Z–A, creation date, or last-changed date, each newest or oldest first). Click a chip at
   the top of the column to switch; the choice is remembered.
 - **A real editor** — headings, quotes, code blocks, todos, images, bold/italic/strikethrough/code

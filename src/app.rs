@@ -4771,12 +4771,21 @@ impl NoteCraft {
                                     resp.on_hover_text("open this page at the match");
                                 }
                             } else {
-                                let order =
-                                    flat_page_order(&self.vault, self.page_sort, self.page_sort_rev);
+                                let order = flat_page_order(
+                                    &self.vault,
+                                    self.page_sort,
+                                    self.page_sort_rev,
+                                    self.nb.as_deref(),
+                                );
                                 if order.is_empty() {
                                     ui.add_space(6.0);
+                                    let msg = if self.nb.is_some() {
+                                        "No pages in this notebook yet.\nCtrl+N creates one."
+                                    } else {
+                                        "No pages in this vault yet.\nCtrl+N creates one."
+                                    };
                                     ui.label(
-                                        RichText::new("No pages in this vault yet.\nCtrl+N creates one.")
+                                        RichText::new(msg)
                                             .family(theme::fam(theme::F_REG))
                                             .size(12.5)
                                             .color(t.faint),
@@ -4785,7 +4794,14 @@ impl NoteCraft {
                                 for idx in &order {
                                     let p = &self.vault.pages[*idx];
                                     let selected = self.page.as_deref() == Some(p.path.as_path());
-                                    let meta = format!("{} / {}", p.notebook, p.section);
+                                    // the list is scoped to one notebook, so naming it on every row
+                                    // would be the same word down the column: the chapter is the
+                                    // part that still tells you where a page lives
+                                    let meta = if self.nb.is_some() {
+                                        p.section.clone()
+                                    } else {
+                                        format!("{} / {}", p.notebook, p.section)
+                                    };
                                     let tail = page_date_line(p, self.page_sort);
                                     let resp =
                                         page_row(ui, &p.title, &meta, "", &tail, None, selected, &t);
@@ -13094,13 +13110,28 @@ fn page_date_line(p: &Page, sort: PageSort) -> String {
         .unwrap_or_default()
 }
 
-/// The indices of every page in the vault, in the flat list's order.
+/// The indices of the pages the flat list shows, in its order.
+///
+/// `notebook` is the notebook the list is scoped to: the "All pages" chip is the second shape of the
+/// *page* column, one tier under the rail's notebook list, so it answers "every page in the notebook
+/// I am in", not "every page in the vault". `None` (no notebook ticked) falls back to the whole
+/// vault, so the column is never blank on a vault whose notebooks failed to load.
 ///
 /// Ties fall through to the notebook, then the chapter, then the path, so two pages with the same
 /// name (the ordinary case — every chapter has an "Untitled page") never swap places between frames
 /// and a click always lands where the row was.
-fn flat_page_order(vault: &Vault, sort: PageSort, reversed: bool) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..vault.pages.len()).collect();
+fn flat_page_order(
+    vault: &Vault,
+    sort: PageSort,
+    reversed: bool,
+    notebook: Option<&str>,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..vault.pages.len())
+        .filter(|&i| match notebook {
+            Some(nb) => vault.pages[i].notebook == nb,
+            None => true,
+        })
+        .collect();
     order.sort_by(|&a, &b| {
         let pa = &vault.pages[a];
         let pb = &vault.pages[b];
@@ -13698,9 +13729,9 @@ mod tests_page_list {
             page("Personal", "Notes", "Alpha", None),
             page("Work", "Plans", "CharliE", None),
         ]);
-        let order = flat_page_order(&v, PageSort::Name, false);
+        let order = flat_page_order(&v, PageSort::Name, false, None);
         assert_eq!(titles(&v, &order), vec!["Alpha", "budget", "CharliE"]);
-        let order = flat_page_order(&v, PageSort::Name, true);
+        let order = flat_page_order(&v, PageSort::Name, true, None);
         assert_eq!(titles(&v, &order), vec!["CharliE", "budget", "Alpha"]);
     }
 
@@ -13718,24 +13749,24 @@ mod tests_page_list {
             page_dates("Inbox", "Notes", "undated", None, None),
         ]);
 
-        let created = flat_page_order(&v, PageSort::Created, false);
+        let created = flat_page_order(&v, PageSort::Created, false, None);
         assert_eq!(
             titles(&v, &created),
             vec!["made recently", "old untouched", "edited lately", "undated"]
         );
-        let changed = flat_page_order(&v, PageSort::Changed, false);
+        let changed = flat_page_order(&v, PageSort::Changed, false, None);
         assert_eq!(
             titles(&v, &changed),
             vec!["edited lately", "made recently", "old untouched", "undated"]
         );
 
         // reversing each one turns that whole list around
-        let created = flat_page_order(&v, PageSort::Created, true);
+        let created = flat_page_order(&v, PageSort::Created, true, None);
         assert_eq!(
             titles(&v, &created),
             vec!["undated", "edited lately", "old untouched", "made recently"]
         );
-        let changed = flat_page_order(&v, PageSort::Changed, true);
+        let changed = flat_page_order(&v, PageSort::Changed, true, None);
         assert_eq!(
             titles(&v, &changed),
             vec!["undated", "old untouched", "made recently", "edited lately"]
@@ -13754,6 +13785,24 @@ mod tests_page_list {
         assert_eq!(page_date_line(&undated, PageSort::Changed), "");
     }
 
+    /// The all-pages list belongs to the page column, which sits under the rail's notebook list: it
+    /// lists the pages of the ticked notebook, never someone else's. With no notebook ticked it
+    /// falls back to the whole vault so the column is never blank.
+    #[test]
+    fn the_flat_list_is_scoped_to_the_ticked_notebook() {
+        let v = vault(vec![
+            page("Work", "Plans", "budget", None),
+            page("Personal", "Notes", "alpha", None),
+            page("Work", "Notes", "zeta", None),
+        ]);
+        let work = flat_page_order(&v, PageSort::Name, false, Some("Work"));
+        assert_eq!(titles(&v, &work), vec!["budget", "zeta"]);
+        let personal = flat_page_order(&v, PageSort::Name, false, Some("Personal"));
+        assert_eq!(titles(&v, &personal), vec!["alpha"]);
+        assert!(flat_page_order(&v, PageSort::Name, false, Some("Inbox")).is_empty());
+        assert_eq!(flat_page_order(&v, PageSort::Name, false, None).len(), 3);
+    }
+
     /// Two pages with the same title are the ordinary case, so the tie must be stable: notebook,
     /// then chapter, then path. Without it two rows swapped places every frame.
     #[test]
@@ -13763,7 +13812,7 @@ mod tests_page_list {
             page("Personal", "Beta", "Untitled page", None),
             page("Personal", "Alpha", "Untitled page", None),
         ]);
-        let order = flat_page_order(&v, PageSort::Name, false);
+        let order = flat_page_order(&v, PageSort::Name, false, None);
         let places: Vec<(String, String)> = order
             .iter()
             .map(|i| {

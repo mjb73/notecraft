@@ -1,6 +1,6 @@
 [package]
 name = "notecraft"
-version = "2.1.1"
+version = "2.1.2"
 edition = "2024"
 rust-version = "1.90"
 description = "NoteCraft — a fast native notes, todos and idea-capture app. Plain markdown on disk."
