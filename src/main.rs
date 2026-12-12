@@ -455,6 +455,11 @@ fn run_gui_with(root: PathBuf, ai_setup: bool) -> eframe::Result<()> {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("NoteCraft")
         .with_app_id("notecraft")
+        // No compositor title bar: the identity row *is* the title bar — the name and the three
+        // views at its left end, the window's own minimise/maximise/close at its right, a drag on its
+        // empty space, and `window_frame` drawing the edge and the eight resize bands. That is
+        // DolphinCraft's window, and it is one strip of chrome instead of two.
+        .with_decorations(false)
         .with_inner_size([1300.0, 840.0])
         .with_min_inner_size([940.0, 600.0]);
     if let Some(icon) = app_icon() {

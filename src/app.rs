@@ -53,6 +53,21 @@ const GLYPH_RECENT_MAX: usize = 24;
 /// breadcrumb gets what is left, and nothing at all when that is under 40 pt.
 const SEARCH_BOX_W: f32 = 232.0;
 
+/// The width of one of the window's three buttons in the identity row. 34 pt keeps the close button
+/// in the corner without crowding the theme swatch beside it.
+const WINDOW_BUTTON_W: f32 = 34.0;
+
+/// …and its height. 28 pt in a 34 pt row is DolphinCraft's own: the three marks sit in the row with
+/// 3 pt of air above and below them, and the glyph's size is a fraction of the button, not a constant.
+const WINDOW_BUTTON_H: f32 = 28.0;
+
+/// Maximize or restore the window, whichever it is not. The middle window button and a double click
+/// on the strip's empty space both come through here, so the two cannot disagree.
+fn toggle_maximized(ctx: &egui::Context) {
+    let now = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!now));
+}
+
 /// The white margins either side of the text when a theme draws a page sheet: Word's document view,
 /// measured in its own proportions rather than as a border.
 const PAGE_PAD: f32 = 46.0;
@@ -141,14 +156,23 @@ enum NoteTextSize {
     Large,
 }
 
+/// The note's size can be nudged between the three presets: 70 % to 220 % of the chosen step. Below
+/// 70 % the para base is under 10 pt; above 220 % a single line of body text no longer fits the
+/// measure, and the page reads as a column of three words.
+const NOTE_ZOOM_MIN: f32 = 0.7;
+const NOTE_ZOOM_MAX: f32 = 2.2;
+
 impl NoteTextSize {
-    /// The same multipliers the editor's per-run `size S M L` uses, so "large note" and "large
-    /// words" mean the same amount of larger.
+    /// The note's own steps — deliberately a notch above the editor's per-run `size S M L`
+    /// (`doc::size_scale`: 0.82 / 1.0 / 1.32). The page is the thing being read, so every Display
+    /// step sits about 18 % larger than the matching word step; the two are no longer the same
+    /// number, they are the same *shape* one notch apart. Measured on the para base of 15 pt:
+    /// S 14.6, M 17.7, L 23.4.
     fn scale(self) -> f32 {
         match self {
-            NoteTextSize::Small => doc::size_scale(-1),
-            NoteTextSize::Medium => doc::size_scale(0),
-            NoteTextSize::Large => doc::size_scale(1),
+            NoteTextSize::Small => 0.97,
+            NoteTextSize::Medium => 1.18,
+            NoteTextSize::Large => 1.56,
         }
     }
 
@@ -239,6 +263,10 @@ struct Palette {
     query: String,
     sel: usize,
     focus: bool,
+    /// False on the frame it was opened. The click that opened it — the search box, or a menu — is
+    /// still in that frame's input, so an outside-click test would close the palette before it had
+    /// been drawn once. Set to true at the end of the first frame it is shown.
+    settled: bool,
 }
 
 /// The symbol picker's own state: the search term, which chip is live (`None` = the recents row, not a
@@ -319,8 +347,20 @@ pub struct NoteCraft {
     read_mode_before_unreadable: Option<bool>,
     /// The notebooks rail and the page list can each be folded away, so the note gets the whole
     /// window width. Remembered in state.json (`rail_open` / `pages_open`), defaulting to open.
+    /// The two flags are kept for older state files; the panel is one, and `panels_open` reads both.
     rail_open: bool,
     pages_open: bool,
+    /// Which of the panel's three sections are folded away — notebooks, their chapters, the pages of
+    /// the ticked chapter. Remembered (`rail_fold_notebooks` and friends) so a person who folds the
+    /// notebooks away does not have to do it again every morning.
+    nb_folded: bool,
+    sec_folded: bool,
+    pages_folded: bool,
+    /// Ctrl+wheel: the side panel's own zoom (0.8–1.6), and a multiplier on the note's S/M/L step
+    /// (0.7–2.2) so the page can be read at a size the three presets do not happen to hit. Picking a
+    /// preset in the Display menu resets `note_zoom` to 1.0, so the menu stays the coarse control.
+    panel_zoom: f32,
+    note_zoom: f32,
     /// Which shape column two draws, and how the flat list is ordered. Remembered in state.json so a
     /// restart comes back to the view the user was working in.
     page_list: PageListMode,
@@ -335,8 +375,9 @@ pub struct NoteCraft {
     img_rounded: bool,
     /// How round those corners are: S/M/L, a fraction of the picture's shorter side.
     img_radius: CornerStep,
-    /// The note's text size, a step on the same scale the editor's `size S M L` row uses. Large is
-    /// the default: the note is the thing being read, so it is set for reading, not for fitting.
+    /// The note's text size — the same three-step shape as the editor's `size S M L` row, one
+    /// notch larger (see `NoteTextSize::scale`). Large is the default: the note is the thing being
+    /// read, so it is set for reading, not for fitting.
     note_text: NoteTextSize,
     /// The face the note body is set in. The chrome keeps the house face: a note in Fraunces must not
     /// turn the toolbar into a serif. A display preference (state.json), like the text size.
@@ -455,6 +496,10 @@ pub struct NoteCraft {
     /// Where the caret sits, `(block, char)`: what a Shift+arrow marking grows from and what tells
     /// Copy which line it is on.
     caret: Option<(usize, usize)>,
+    /// A caret to claim before the blocks draw — `(block, char)`. A picture holds no caret, so the
+    /// line to write in under one is made and then focused here; it has to be claimed before the
+    /// block is drawn next frame, or the first keystroke has nowhere to go.
+    pending_caret: Option<(usize, usize)>,
     /// The last non-empty marking in each block. egui collapses a selection on *any* button press,
     /// so this is what lets a right-click keep the marked words (and the menu act on them).
     last_sel: std::collections::HashMap<usize, (usize, usize)>,
@@ -1577,10 +1622,16 @@ impl NoteCraft {
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
         let state = load_state();
+        // A profile with no saved theme opens in Dolphin (the Craft-suite look); a saved id that this
+        // build no longer knows falls back the same way rather than to index 0 of the list.
+        let fallback = theme::themes()
+            .iter()
+            .position(|t| t.id == theme::default_theme())
+            .unwrap_or(0);
         let theme_idx = state
             .theme
             .and_then(|id| theme::themes().iter().position(|t| t.id == id))
-            .unwrap_or(0);
+            .unwrap_or(fallback);
         let t = theme::themes()[theme_idx];
         theme::apply(&cc.egui_ctx, &t);
 
@@ -1617,8 +1668,14 @@ impl NoteCraft {
             saved_at: None,
             read_mode: state.read_mode,
             read_mode_before_unreadable: None,
-            rail_open: state.rail_open.unwrap_or(true),
-            pages_open: state.pages_open.unwrap_or(true),
+            // one panel now: it is open unless *both* remembered flags say otherwise
+            rail_open: state.rail_open.unwrap_or(true) || state.pages_open.unwrap_or(true),
+            pages_open: state.rail_open.unwrap_or(true) || state.pages_open.unwrap_or(true),
+            nb_folded: state.rail_fold_notebooks.unwrap_or(false),
+            sec_folded: state.rail_fold_chapters.unwrap_or(false),
+            pages_folded: state.rail_fold_pages.unwrap_or(false),
+            panel_zoom: state.panel_zoom.unwrap_or(1.0).clamp(theme::PANEL_ZOOM_MIN, theme::PANEL_ZOOM_MAX),
+            note_zoom: state.note_zoom.unwrap_or(1.0).clamp(NOTE_ZOOM_MIN, NOTE_ZOOM_MAX),
             page_list: PageListMode::from_id(state.page_list.as_deref()),
             page_sort: PageSort::from_id(state.page_sort.as_deref()),
             page_sort_rev: state.page_sort_rev.unwrap_or(false),
@@ -1700,6 +1757,7 @@ impl NoteCraft {
             selected_block: None,
             block_selection: None,
             caret: None,
+            pending_caret: None,
             last_sel: std::collections::HashMap::new(),
             mark: None,
             drag_from: None,
@@ -2466,13 +2524,23 @@ impl NoteCraft {
             "Pages view" => self.view = View::Pages,
             "Page list: chapters" => {
                 self.view = View::Pages;
+                self.rail_open = true;
                 self.pages_open = true;
                 self.page_list = PageListMode::Hierarchy;
             }
             "Page list: all pages" => {
                 self.view = View::Pages;
+                self.rail_open = true;
                 self.pages_open = true;
                 self.page_list = PageListMode::Flat;
+            }
+            // the one way back from a zoom: two columns at two scales is easy to lose, and the wheel
+            // can sit at 80 % as happily as at 160 %
+            "Reset zoom" => {
+                self.panel_zoom = 1.0;
+                self.note_zoom = 1.0;
+                self.save_state_soon();
+                self.flash("zoom back to 100%");
             }
             "Toggle read / edit" => self.read_mode = !self.read_mode,
             "Cycle theme" => self.cycle_theme(),
@@ -2485,8 +2553,12 @@ impl NoteCraft {
                     self.flash("saved");
                 }
             }
-            "Toggle notebooks panel" => self.rail_open = !self.rail_open,
-            "Toggle page list" => self.pages_open = !self.pages_open,
+            // One panel now, so both commands toggle the same column.
+            "Toggle notebooks panel" | "Toggle page list" => {
+                let open = !(self.rail_open || self.pages_open);
+                self.rail_open = open;
+                self.pages_open = open;
+            }
             "Duplicate page" => match self.page.clone() {
                 Some(p) => match Ops::duplicate_page(&p) {
                     Ok(newp) => {
@@ -2522,6 +2594,47 @@ impl NoteCraft {
 
     /// Write state.json as soon as a display preference changes, so it survives a crash as well as
     /// a clean exit. Only cheap, rarely-pressed settings go through this — never anything per frame.
+    /// The note's text scale: the Display menu's S/M/L step, times the person's own Ctrl+wheel.
+    fn note_scale(&self) -> f32 {
+        self.note_text.scale() * self.note_zoom
+    }
+
+    /// Ctrl+wheel over the panel zooms the panel, over the note zooms the note — the two columns are
+    /// separate type, and a person resizing one does not always mean the other.
+    ///
+    /// The delta arrives as `zoom_delta`, not as scroll: egui diverts a wheel notch pressed with its
+    /// zoom modifier (Ctrl) into `zoom_factor_delta`, so `smooth_scroll_delta` stays at zero and a
+    /// handler reading scroll never fires. Its `exp(0.005 · δ)` is a whole-UI step — one notch is
+    /// ~1.28 — which is far too coarse for a 12.5 pt column, so the log is halved: one notch is ~13 %.
+    fn wheel_zoom(&mut self, ctx: &egui::Context) {
+        let (zoom, pos) = ctx.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
+        if (zoom - 1.0).abs() < 0.001 {
+            return;
+        }
+        let Some(pos) = pos else { return };
+        // ~7 % a notch: egui's own step is exp(0.005 · δ), about 17 % here, which overshoots a 12.5 pt
+        // column by the third notch and lands on the clamp
+        let factor = zoom.powf(0.22);
+        // the panel is 300 pt wide (26 when folded, and then the pointer is over the note anyway)
+        if self.panels_open() && pos.x <= 300.0 {
+            let z = (self.panel_zoom * factor).clamp(theme::PANEL_ZOOM_MIN, theme::PANEL_ZOOM_MAX);
+            if (z - self.panel_zoom).abs() > 0.001 {
+                self.panel_zoom = z;
+                self.save_state_soon();
+            }
+        } else {
+            let z = (self.note_zoom * factor).clamp(NOTE_ZOOM_MIN, NOTE_ZOOM_MAX);
+            if (z - self.note_zoom).abs() > 0.001 {
+                self.note_zoom = z;
+                self.save_state_soon();
+            }
+        }
+    }
+
+    fn panels_open(&self) -> bool {
+        self.rail_open || self.pages_open
+    }
+
     fn save_state_soon(&self) {
         save_state(self);
     }
@@ -2737,11 +2850,11 @@ impl NoteCraft {
         if shift_z || redo {
             self.redo_doc();
         }
-        if one {
-            self.rail_open = !self.rail_open;
-        }
-        if two {
-            self.pages_open = !self.pages_open;
+        if one || two {
+            // one panel: Ctrl+1 and Ctrl+2 both fold the column away and back
+            let open = !(self.rail_open || self.pages_open);
+            self.rail_open = open;
+            self.pages_open = open;
         }
         if t && !shift_t {
             self.view = View::Tasks;
@@ -2755,6 +2868,7 @@ impl NoteCraft {
                 query: self.search.clone(),
                 sel: 0,
                 focus: true,
+                settled: false,
             });
         }
         if n {
@@ -2811,6 +2925,7 @@ impl NoteCraft {
                 query: String::new(),
                 sel: 0,
                 focus: true,
+                settled: false,
             });
         }
     }
@@ -3107,76 +3222,19 @@ impl NoteCraft {
         let mut search_clicked = false;
         let mut export: Option<ExFmt> = None;
 
-        // ---- row 1: the document's identity and the way into search
+        // ---- the identity row: the name, the three views, and the bar's commands, on one line
+        //
+        // This is DolphinCraft's tab strip. NoteCraft used to spend two rows here — an identity row
+        // and a menu line under it — and the menu line held nothing the identity row could not: the
+        // three views are tabs, and AI / Display / Export are commands, so they all belong on the
+        // strip, which gives the note back a whole 26 pt of height.
         egui::TopBottomPanel::top("top")
             .exact_height(theme::BAR_ROW1_H)
             .frame(
                 egui::Frame::new()
                     .fill(t.panel)
-                    .inner_margin(Margin::symmetric(theme::BAR_PAD as i8, 4)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(theme::BAR_ITEM_GAP, 0.0);
-                    // One wordmark lockup, not "NOTE" and a second "V2" chip competing for the same
-                    // 32 pt row: the name carries the version as a small superscript.
-                    let mark_font = egui::FontId::new(theme::BAR_FONT, theme::fam(theme::F_BOLD));
-                    let name = ui.fonts_mut(|f| {
-                        f.layout_no_wrap("NoteCraft".to_owned(), mark_font, t.accent)
-                    });
-                    let v2_font = egui::FontId::new(9.0, theme::fam(theme::F_BOLD));
-                    let v2 = ui.fonts_mut(|f| {
-                        f.layout_no_wrap(" v2".to_owned(), v2_font, t.accent2)
-                    });
-                    let name_w = name.size().x;
-                    let mark_w = name_w + v2.size().x + 24.0;
-                    let (mark, mark_resp) = ui.allocate_exact_size(
-                        Vec2::new(mark_w, theme::BAR_CTRL_H),
-                        Sense::hover(),
-                    );
-                    mark_resp.on_hover_text("NoteCraft — notes, todos and ideas");
-                    ui.painter().rect_filled(
-                        mark,
-                        CornerRadius::same(t.radius),
-                        t.accent.gamma_multiply(0.18),
-                    );
-                    let ink_y = |g: &std::sync::Arc<egui::Galley>| mark.center().y - g.size().y * 0.5;
-                    ui.painter().galley(
-                        egui::Pos2::new(mark.min.x + 10.0, ink_y(&name)),
-                        name,
-                        t.accent,
-                    );
-                    ui.painter().galley(
-                        egui::Pos2::new(mark.min.x + 10.0 + name_w + 2.0, ink_y(&v2)),
-                        v2,
-                        t.accent2,
-                    );
-                    // The breadcrumb that used to follow is gone: the same words are in the window
-                    // title and the window is already showing the selected notebook and chapter.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(theme::BAR_ITEM_GAP, 0.0);
-                        if theme::theme_swatch(ui, &t).clicked() {
-                            self.cycle_theme();
-                        }
-                        if search_box(ui, &t).clicked() {
-                            search_clicked = true;
-                        }
-                    });
-                });
-            });
-
-        // ---- row 2: the tab strip, ruled off from the ribbon content under it
-        // ---- row 2: the tab line, then the commands that belong to the tab that is up
-        egui::TopBottomPanel::top("ribbon")
-            .exact_height(if self.ribbon_open {
-                theme::BAR_TABS_H + theme::BAR_CONTENT_H
-            } else {
-                theme::BAR_TABS_H
-            })
-            .frame(
-                egui::Frame::new()
-                    // a shade off the row above it, the same three strips in every theme
-                    .fill(t.panel2)
+                    // no vertical margin: a tab's plate has to reach the row's floor, where its
+                    // accent rule is, and 4 pt of padding would float it 4 pt above the band under it
                     .inner_margin(Margin {
                         left: theme::BAR_PAD as i8,
                         right: theme::BAR_PAD as i8,
@@ -3185,49 +3243,153 @@ impl NoteCraft {
                     }),
             )
             .show(ctx, |ui| {
-                let band = ui.max_rect();
-                // No spacing between the two strips: the row gap is part of the two heights, and a
-                // 5 pt item spacing here stole the caption line's last points and clipped it.
-                ui.spacing_mut().item_spacing.y = 0.0;
-                {
-                    // A ribbon is flat: egui's stock buttons (Export, Display) would otherwise draw a
-                    // box on the band and be the only boxed controls in it.
-                    let w = &mut ui.visuals_mut().widgets;
-                    w.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-                    w.inactive.bg_fill = egui::Color32::TRANSPARENT;
-                    w.inactive.bg_stroke = egui::Stroke::NONE;
-                    w.inactive.fg_stroke = egui::Stroke::new(1.0_f32, t.dim);
-                    w.hovered.weak_bg_fill = t.card_hover;
+                // The window has no title bar of its own any more, so this strip is one: a press on
+                // its empty space drags the window and a double click maximizes or restores it.
+                // Registered *first*, so every control drawn after it is on top and keeps its own
+                // clicks (egui gives a click to the last widget that senses it).
+                let strip = ui.interact(
+                    ui.max_rect(),
+                    egui::Id::new("strip_drag"),
+                    Sense::click_and_drag(),
+                );
+                if strip.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
-                // the tab line: the views, and the two commands that are not a view at all
-                let strip = ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
-                    if theme::ribbon_tab(ui, "Pages", self.view == View::Pages, &t, theme::BAR_TABS_H)
-                        .clicked()
-                    {
-                        self.view = View::Pages;
-                    }
-                    if theme::ribbon_tab(ui, "Tasks", self.view == View::Tasks, &t, theme::BAR_TABS_H)
-                        .clicked()
-                    {
-                        self.view = View::Tasks;
-                    }
-                    if theme::ribbon_tab(ui, "Tags", self.view == View::Tags, &t, theme::BAR_TABS_H)
-                        .clicked()
-                    {
-                        self.view = View::Tags;
+                if strip.double_clicked() {
+                    toggle_maximized(ui.ctx());
+                }
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(theme::BAR_ITEM_GAP, 0.0);
+                    // The window's name, as DolphinCraft prints it: plain text in the strip's own ink
+                    // with the release beside it in the dim colour, 6 pt apart — no plate, no accent
+                    // box. Two apps of one suite should read as siblings at the first glance, and a
+                    // blue pill was the one thing in the strip that belonged to neither of them.
+                    let name_font = egui::FontId::new(12.5, theme::fam(theme::F_REG));
+                    let name = ui.fonts_mut(|f| {
+                        f.layout_no_wrap("NoteCraft".to_owned(), name_font, t.text)
+                    });
+                    let ver_font = egui::FontId::new(11.5, theme::fam(theme::F_REG));
+                    let ver = ui.fonts_mut(|f| {
+                        f.layout_no_wrap(crate::update::VERSION.to_owned(), ver_font, t.dim)
+                    });
+                    // 10 pt of lead-in, then the two words and the 6 pt between them, then 10 pt of
+                    // air: the name starts where a title bar's name starts, on the bar's own margin.
+                    let mark_w = name.size().x + 6.0 + ver.size().x + 20.0;
+                    let (mark, mark_resp) = ui.allocate_exact_size(
+                        Vec2::new(mark_w, theme::BAR_CTRL_H),
+                        Sense::hover(),
+                    );
+                    mark_resp.on_hover_text("NoteCraft — notes, todos and ideas");
+                    ui.painter().galley(
+                        egui::Pos2::new(
+                            mark.min.x + 10.0,
+                            mark.center().y - name.size().y * 0.5,
+                        ),
+                        name.clone(),
+                        t.text,
+                    );
+                    ui.painter().galley(
+                        egui::Pos2::new(
+                            mark.min.x + 10.0 + name.size().x + 6.0,
+                            mark.center().y - ver.size().y * 0.5,
+                        ),
+                        ver,
+                        t.dim,
+                    );
+                    // The breadcrumb that used to follow is gone: the same words are in the window
+                    // title and the window is already showing the selected notebook and chapter.
+                    ui.add_space(10.0);
+                    // The tabs: 2 pt apart, because each carries its own 10 pt of side padding and a
+                    // tab strip's tabs are plates that touch, not rows of spaced-out labels.
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (label, view) in [
+                        ("Pages", View::Pages),
+                        ("Tasks", View::Tasks),
+                        ("Tags", View::Tags),
+                    ] {
+                        if theme::ribbon_tab(ui, label, self.view == view, &t, theme::BAR_ROW1_H)
+                            .clicked()
+                        {
+                            self.view = view;
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(theme::BAR_ITEM_GAP, 0.0);
-                        let (glyph, tip) = if self.ribbon_open {
-                            ("↑", "fold the ribbon away (more room for the note)")
-                        } else {
-                            ("↓", "show the ribbon")
-                        };
-                        if theme::icon_button_bar(ui, glyph, tip, &t).clicked() {
-                            self.ribbon_open = !self.ribbon_open;
+                        // The window's own three buttons, first in the cluster so they own the
+                        // right-hand corner: minimising, maximising (or restoring a maximized window)
+                        // and closing it. They are 34 pt wide and touch each other, as a title bar's
+                        // buttons do; the close one goes red under the pointer.
+                        let maximized = ui.ctx().input(|i| i.viewport().maximized).unwrap_or(false);
+                        // 1 pt between them, as DolphinCraft draws the same three in its own strip
+                        ui.spacing_mut().item_spacing.x = 1.0;
+                        for (what, glyph, tip) in [
+                            ("close", "close", "Close"),
+                            (
+                                "max",
+                                if maximized { "restore" } else { "maximize" },
+                                if maximized { "Restore" } else { "Maximize" },
+                            ),
+                            ("min", "minimize", "Minimize"),
+                        ] {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(WINDOW_BUTTON_W, WINDOW_BUTTON_H),
+                                Sense::click(),
+                            );
+                            let closing = what == "close";
+                            if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(3),
+                                    if closing {
+                                        theme::CLOSE_HOVER_FILL
+                                    } else {
+                                        t.card_hover
+                                    },
+                                );
+                            }
+                            theme::window_glyph(
+                                ui.painter(),
+                                rect,
+                                glyph,
+                                if closing && resp.hovered() {
+                                    Color32::WHITE
+                                } else {
+                                    t.dim
+                                },
+                            );
+                            if resp.on_hover_text(tip).clicked() {
+                                match what {
+                                    "min" => ui
+                                        .ctx()
+                                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                                    "max" => toggle_maximized(ui.ctx()),
+                                    _ => ui
+                                        .ctx()
+                                        .send_viewport_cmd(egui::ViewportCommand::Close),
+                                }
+                            }
                         }
-                        theme::ribbon_menu(ui, "Export", &t, false, |ui| {
+                        ui.spacing_mut().item_spacing.x = theme::BAR_ITEM_GAP;
+                        ui.add_space(4.0);
+                        if theme::theme_swatch(ui, &t).clicked() {
+                            self.cycle_theme();
+                        }
+                        // The search box is the first thing to go on a narrow strip — Ctrl+K and
+                        // Ctrl+F open the same palette, and a box clipped at its left edge reads as a
+                        // broken control rather than as a window that is simply small. 230 is the
+                        // three menus plus the fold, measured off the row itself (they are 26, 60, 62
+                        // and 24 pt wide with 6 pt between them).
+                        if ui.available_width() > SEARCH_BOX_W + 230.0 && search_box(ui, &t).clicked() {
+                            search_clicked = true;
+                        }
+                        // The commands that are not a view, at the far end of the strip where
+                        // DolphinCraft keeps its own. They stay here rather than in the command row:
+                        // that row folds away, and a menu you cannot reach while it is folded is a
+                        // menu the person reports as missing.
+                        // All three menus dismiss alike: a click outside closes them, a click on a
+                        // row inside does not (each row closes its own menu). Export used to fall
+                        // back to egui's default, which also closed on a click *inside* the menu.
+                        theme::ribbon_menu(ui, "Export", &t, true, |ui| {
                             if ui.button("HTML (single file)…").clicked() {
                                 export = Some(ExFmt::Html);
                                 ui.close();
@@ -3247,19 +3409,54 @@ impl NoteCraft {
                         });
                         theme::ribbon_menu(ui, "Display", &t, true, |ui| self.display_menu(ui, &t));
                         theme::ribbon_menu(ui, "AI", &t, true, |ui| self.ai_menu(ui, &t));
+                        // The ribbon's own fold. It lives on the strip that never folds, or the only
+                        // way to bring the command row back would be inside the row that is gone.
+                        let (glyph, tip) = if self.ribbon_open {
+                            ("↑", "fold the ribbon away (more room for the note)")
+                        } else {
+                            ("↓", "show the ribbon")
+                        };
+                        if theme::icon_button_bar(ui, glyph, tip, &t).clicked() {
+                            self.ribbon_open = !self.ribbon_open;
+                        }
                     });
                 });
-                ui.painter().hline(
-                    band.x_range(),
-                    strip.response.rect.max.y,
-                    egui::Stroke::new(1.0_f32, t.border),
-                );
-                // The command row: the groups of the tab that is up. Search is not one of them — the
-                // palette does it (title row, Ctrl+K, Ctrl+F) and F3 walks the matches it lands on.
-                // Folded away, the tab line stays and this row (and its captions) give the note back
-                // their 46 pt.
-                if self.ribbon_open {
-                ui.horizontal_top(|ui| {
+            });
+
+        // ---- the command row: the groups of the tab that is up
+        //
+        // Folded away it is not drawn at all: the strip above keeps the views and the menus, and the
+        // note gets the whole 46 pt back. (It used to stay up as a bare tab line, which is the row
+        // this change removed.)
+        if self.ribbon_open {
+            egui::TopBottomPanel::top("ribbon")
+                .exact_height(theme::BAR_CONTENT_H)
+                .frame(
+                    egui::Frame::new()
+                        // a shade off the row above it, the same two strips in every theme
+                        .fill(t.panel2)
+                        .inner_margin(Margin {
+                            left: theme::BAR_PAD as i8,
+                            right: theme::BAR_PAD as i8,
+                            top: 0,
+                            bottom: 0,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    let band = ui.max_rect();
+                    // A ribbon is flat: egui's stock buttons would otherwise draw a box on the band
+                    // and be the only boxed controls in it.
+                    {
+                        let w = &mut ui.visuals_mut().widgets;
+                        w.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                        w.inactive.bg_fill = egui::Color32::TRANSPARENT;
+                        w.inactive.bg_stroke = egui::Stroke::NONE;
+                        w.inactive.fg_stroke = egui::Stroke::new(1.0_f32, t.dim);
+                        w.hovered.weak_bg_fill = t.card_hover;
+                    }
+                    // The command row: the groups of the tab that is up. Search is not one of them —
+                    // the palette does it (strip, Ctrl+K, Ctrl+F) and F3 walks the matches it lands on.
+                    ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(theme::BAR_ITEM_GAP, 0.0);
                     match self.view {
                         View::Pages => {
@@ -3487,9 +3684,16 @@ impl NoteCraft {
                         // Tags has no commands of its own yet: the chips in the view are the actions.
                         View::Tags => {}
                     }
+                    });
+                    // The rule along the band's own top edge: the two strips are different fills, and
+                    // the hairline is what makes them read as two rows rather than one tall one.
+                    ui.painter().hline(
+                        band.x_range(),
+                        band.top(),
+                        egui::Stroke::new(1.0_f32, t.border),
+                    );
                 });
-                }
-            });
+        }
         if let Some(back) = find_step {
             self.find_next_in_page(back);
         }
@@ -3516,6 +3720,7 @@ impl NoteCraft {
                 query: String::new(),
                 sel: 0,
                 focus: true,
+                settled: false,
             });
         }
         if let Some(how) = export {
@@ -3576,6 +3781,9 @@ impl NoteCraft {
                 &t,
             ) {
                 self.note_text = size;
+                // the presets are the coarse control: picking one drops the wheel's own nudge, so the
+                // menu always means what it says
+                self.note_zoom = 1.0;
                 self.save_state_soon();
             }
             ui.separator();
@@ -3934,7 +4142,7 @@ impl NoteCraft {
                             egui::Label::new(
                                 RichText::new(&clock)
                                     .family(theme::fam(theme::F_MONO))
-                                    .size(11.0)
+                                    .size(CLOCK_SIZE)
                                     .color(t.dim),
                             )
                             .truncate(),
@@ -3976,8 +4184,11 @@ impl NoteCraft {
         let mut kill_sec: Option<(String, String)> = None;
         let mut rename: Option<RenameTarget> = None;
 
+        // One panel, three sections: notebooks, their chapters, and the pages of the ticked chapter.
+        // It was two panels (206 + 268) saying "notebook → chapter → page" side by side; as one column
+        // at the page list's width the same chain reads top to bottom, and the note gets the rest.
         egui::SidePanel::left("rail")
-            .exact_width(206.0)
+            .exact_width(300.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
@@ -4015,7 +4226,7 @@ impl NoteCraft {
                                 egui::Label::new(
                                     RichText::new(vault_name)
                                         .family(theme::fam(theme::F_MONO))
-                                        .size(10.5)
+                                        .size(10.5 * theme::panel_zoom())
                                         .color(t.dim),
                                 )
                                 .truncate(),
@@ -4029,7 +4240,7 @@ impl NoteCraft {
                                         if nb_count == 1 { "notebook" } else { "notebooks" },
                                     ))
                                     .family(theme::fam(theme::F_MONO))
-                                    .size(10.0)
+                                    .size(10.0 * theme::panel_zoom())
                                     .color(t.faint),
                                 )
                                 .truncate(),
@@ -4041,23 +4252,42 @@ impl NoteCraft {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            theme::section_label(ui, "Notebooks", &t);
+                            // Folded, the row names the notebook inside it — "Notebooks : Personal" —
+                            // so a closed section still answers "which one did I pick?". 34 pt is kept
+                            // clear for the fold-the-whole-panel arrow beside it.
+                            let nb_now = if self.nb_folded {
+                                self.nb.clone().unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            if theme::section_head(ui, "Notebooks", Some(&nb_now), !self.nb_folded, 34.0, &t)
+                                .on_hover_text("fold the notebooks away")
+                                .clicked()
+                            {
+                                self.nb_folded = !self.nb_folded;
+                                self.save_state_soon();
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if theme::icon_button(
+                                    if theme::icon_button_sized(
                                         ui,
                                         "←",
-                                        "fold the notebooks panel away (Ctrl+1)",
+                                        "fold the whole panel away (Ctrl+1)",
+                                        22.0,
                                         &t,
                                     )
                                     .clicked()
                                     {
                                         self.rail_open = false;
+                                        self.pages_open = false;
                                     }
                                 },
                             );
                         });
+                        if self.nb_folded {
+                            // the section is a row when folded; nothing under it
+                        } else {
                         let notebooks = self.vault.notebooks.clone();
                         for nb in &notebooks {
                             let pages: usize = nb
@@ -4094,12 +4324,27 @@ impl NoteCraft {
                         if theme::rail_row(ui, "+ Notebook", false, None, 0.0, theme::RailTier::Action, &t).clicked() {
                             new_notebook = true;
                         }
-                        ui.add_space(10.0);
+                        }
+                        // a folded section is one row, so the gap under it closes up: three closed
+                        // heads sat 36 pt apart and read as three unrelated rows, not as one column
+                        ui.add_space(if self.nb_folded { 0.0 } else { 10.0 });
                         // The heading belongs to the panel, not to the selection. It used to sit inside
                         // the `if let` below, so with no notebook picked the rail dropped "Chapters"
                         // entirely and left `+ Chapter` alone under `+ Notebook` — the second list had
                         // no name, while `Notebooks` above it did.
-                        theme::section_label(ui, "Chapters", &t);
+                        let sec_now = if self.sec_folded {
+                            self.sec.clone().unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        if theme::section_head(ui, "Chapters", Some(&sec_now), !self.sec_folded, 4.0, &t)
+                            .on_hover_text("fold the chapters away")
+                            .clicked()
+                        {
+                            self.sec_folded = !self.sec_folded;
+                            self.save_state_soon();
+                        }
+                        if !self.sec_folded {
                         if let Some(nb) = self.vault.notebook(&self.nb.clone().unwrap_or_default()) {
                             for sec in &nb.sections {
                                 let selected = self.sec.as_deref() == Some(sec.name.as_str());
@@ -4139,10 +4384,17 @@ impl NoteCraft {
                                     .color(t.faint),
                             );
                         }
-                        // ...and the chapter action under the foot of the chapter list it acts on.
+                        // ...and the chapter action under the foot of the chapter list it acts on —
+                        // inside the fold, because a folded section that still offers "add" is a
+                        // section that has not folded.
                         if theme::rail_row(ui, "+ Chapter", false, None, 8.0, theme::RailTier::Action, &t).clicked() {
                             new_section = true;
                         }
+                        }
+                        ui.add_space(if self.sec_folded { 0.0 } else { 10.0 });
+                        // The pages of the ticked chapter, in the same column and under the same scroll:
+                        // one panel reading notebooks → chapters → pages, top to bottom.
+                        self.pages_section(ui, ctx);
                     });
             });
 
@@ -4251,11 +4503,10 @@ impl NoteCraft {
                 resp.on_hover_text(tip);
             });
         if open {
-            if rail {
-                self.rail_open = true;
-            } else {
-                self.pages_open = true;
-            }
+            // one panel, whichever handle was clicked
+            let _ = rail;
+            self.rail_open = true;
+            self.pages_open = true;
         }
     }
 
@@ -4264,10 +4515,14 @@ impl NoteCraft {
     fn filter_by_tag(&mut self, tag: &str) {
         self.search = format!("#{tag}");
         self.view = View::Pages;
+        self.rail_open = true;
         self.pages_open = true;
     }
 
-    fn page_panel(&mut self, ctx: &egui::Context) {
+    /// The third section of the one panel: the pages of the ticked chapter (or the whole vault, in the
+    /// flat mode), with the mode chips and the sort keys of their own. Drawn into the rail's own scroll
+    /// area, so the three sections share one scrollbar.
+    fn pages_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let t = self.theme;
         let searching = !self.search.trim().is_empty();
         let mut open: Option<PathBuf> = None;
@@ -4277,11 +4532,6 @@ impl NoteCraft {
         // a page being sent to another notebook/section: the target rides beside the action, so the
         // view does not have to be switched to the destination to know where the page is going
         let mut move_page_to: Option<(PathBuf, String, String)> = None;
-        // chapter actions taken in this column — it lists chapters too, so it can pick, rename and
-        // delete them without reaching back to the rail
-        let mut pick_sec: Option<String> = None;
-        let mut rename_sec: Option<String> = None;
-        let mut kill_sec: Option<String> = None;
         // A page row released over another row in the same chapter: (dragged, target, after).
         let mut reorder_drop: Option<(PathBuf, PathBuf, bool)> = None;
 
@@ -4308,15 +4558,6 @@ impl NoteCraft {
         }
         let cur_sec = live_sec.unwrap_or_default();
 
-        egui::SidePanel::left("pages")
-            .exact_width(268.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(t.bg)
-                    .inner_margin(Margin::symmetric(8, 10)),
-            )
-            .show(ctx, |ui| {
                 // The field filters the chapter you are in — the vault-wide search is Ctrl+K. Every
                 // matching page is one row, however many times the words appear on it.
                 let (all_hits, _total) = if searching {
@@ -4335,10 +4576,33 @@ impl NoteCraft {
                 let found = hits_all.len();
                 let hits: Vec<&vault::Hit> = hits_all.into_iter().take(SEARCH_ROWS).collect();
 
-                egui::ScrollArea::vertical()
-                    .id_salt("page_list")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                // ...and folded, the row names the page in hand (or the mode, when the flat list is on
+                // and no page of it is open): the section that holds the note you are reading says so.
+                let page_now = if self.pages_folded {
+                    if self.page_list == PageListMode::Flat {
+                        "All pages".to_owned()
+                    } else {
+                        self.page
+                            .as_ref()
+                            .and_then(|p| self.vault.page_index(p))
+                            .and_then(|i| self.vault.pages.get(i))
+                            .map(|pg| pg.title.clone())
+                            .unwrap_or_default()
+                    }
+                } else {
+                    String::new()
+                };
+                if theme::section_head(ui, "Pages", Some(&page_now), !self.pages_folded, 4.0, &t)
+                    .on_hover_text("fold the pages away")
+                    .clicked()
+                {
+                    self.pages_folded = !self.pages_folded;
+                    self.save_state_soon();
+                }
+                if self.pages_folded {
+                    return;
+                }
+                {
                         // Rows must be exactly as wide as the viewport. Content inside a ScrollArea
                         // can measure wider than its clip (a row's badge text did), and
                         // `available_width` then hands every row ~14 pt more than the column has:
@@ -4352,23 +4616,25 @@ impl NoteCraft {
                         // title saying the same thing as the active chip.
                         ui.horizontal(|ui| {
                             let hierarchy = self.page_list == PageListMode::Hierarchy;
-                            if theme::chip_small(
+                            if theme::chip_small_scaled(
                                 ui,
-                                "Chapters",
+                                "This chapter",
                                 if hierarchy { t.accent } else { t.faint },
+                                theme::panel_zoom(),
                                 &t,
                             )
-                            .on_hover_text("chapters, then the pages of the ticked one")
+                            .on_hover_text("only the pages of the ticked chapter")
                             .clicked()
                             {
                                 self.page_list = PageListMode::Hierarchy;
                                 self.save_state_soon();
                             }
                             let flat = self.page_list == PageListMode::Flat;
-                            if theme::chip_small(
+                            if theme::chip_small_scaled(
                                 ui,
                                 "All pages",
                                 if flat { t.accent } else { t.faint },
+                                theme::panel_zoom(),
                                 &t,
                             )
                             .on_hover_text("every page in the vault, in one list")
@@ -4377,18 +4643,6 @@ impl NoteCraft {
                                 self.page_list = PageListMode::Flat;
                                 self.save_state_soon();
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if theme::icon_button(
-                                    ui,
-                                    "←",
-                                    "fold the page list away (Ctrl+2)",
-                                    &t,
-                                )
-                                .clicked()
-                                {
-                                    self.pages_open = false;
-                                }
-                            });
                         });
                         if self.page_list == PageListMode::Hierarchy {
                         if chapters.is_empty() {
@@ -4406,33 +4660,9 @@ impl NoteCraft {
                             );
                             return;
                         }
-                        for (sec_name, page_count) in &chapters {
-                            let selected = self.sec.as_deref() == Some(sec_name.as_str());
-                            let row = theme::rail_row(
-                                ui,
-                                sec_name,
-                                selected,
-                                Some(page_count.to_string()),
-                                0.0,
-                                theme::RailTier::Chapter,
-                                &t,
-                            );
-                            if row.clicked() {
-                                pick_sec = Some(sec_name.clone());
-                            }
-                            row.context_menu(|ui| {
-                                if ui.button("Rename chapter…").clicked() {
-                                    rename_sec = Some(sec_name.clone());
-                                    ui.close();
-                                }
-                                if ui.button("Delete chapter…").clicked() {
-                                    kill_sec = Some(sec_name.clone());
-                                    ui.close();
-                                }
-                            });
-                        }
-                        ui.add_space(10.0);
-                        theme::section_label(ui, "Pages", &t);
+                        // The chapters are their own section now, one block up: this list is only the
+                        // pages of the ticked one, so picking, renaming and deleting a chapter happen
+                        // in the section that draws it.
                         // A filter can still arrive from a tag chip (`#tag`), so a live one says so
                         // and offers the way out. There is no text field: this column is the list of
                         // the chapter's pages, and typing to search is what Ctrl+K is for.
@@ -4458,7 +4688,7 @@ impl NoteCraft {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if theme::chip_small(ui, "×", t.faint, &t)
+                                        if theme::chip_small_scaled(ui, "×", t.faint, theme::panel_zoom(), &t)
                                             .on_hover_text("clear the tag filter")
                                             .clicked()
                                         {
@@ -4659,7 +4889,7 @@ impl NoteCraft {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if theme::chip_small(ui, "×", t.faint, &t)
+                                            if theme::chip_small_scaled(ui, "×", t.faint, theme::panel_zoom(), &t)
                                                 .on_hover_text("clear the filter")
                                                 .clicked()
                                             {
@@ -4676,7 +4906,7 @@ impl NoteCraft {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new("Sort")
-                                            .family(theme::fam(theme::F_MED))
+                                            .family(theme::fam(theme::F_REG))
                                             .size(10.5)
                                             .color(t.faint),
                                     );
@@ -4685,10 +4915,11 @@ impl NoteCraft {
                                                 sort: PageSort,
                                                 active: PageSort,
                                                 t: &Theme| {
-                                        theme::chip_small(
+                                        theme::chip_small_scaled(
                                             ui,
                                             label,
                                             if sort == active { t.accent } else { t.faint },
+                                            theme::panel_zoom(),
                                             t,
                                         )
                                         .clicked()
@@ -4725,7 +4956,7 @@ impl NoteCraft {
                                         } else {
                                             ("Newest", "newest first — reverse the order")
                                         };
-                                    if theme::chip_small(ui, dir_label, t.accent, &t)
+                                    if theme::chip_small_scaled(ui, dir_label, t.accent, theme::panel_zoom(), &t)
                                         .on_hover_text(dir_tip)
                                         .clicked()
                                     {
@@ -4862,25 +5093,30 @@ impl NoteCraft {
                                 action = Some(("new", PathBuf::new()));
                             }
                         }
-                    });
-            });
+                }
 
-        if let Some(sec) = pick_sec {
-            let nb = self.nb.clone().unwrap_or_default();
-            self.open_chapter(&nb, &sec);
-        }
-        if let Some(sec) = rename_sec {
-            self.rename_buf = sec.clone();
-            self.rename_for = Some(RenameTarget::Section(
-                self.nb.clone().unwrap_or_default(),
-                sec,
-            ));
-        }
-        if let Some(sec) = kill_sec {
-            self.confirm = Some(Confirm::DeleteSection(
-                self.nb.clone().unwrap_or_default(),
-                sec,
-            ));
+        // A page dropped onto another row: the list drew the insertion line, so it has to land
+        // there. `page_drop_order` says where in the on-screen order it goes; the files then get
+        // integer order numbers in that order, which is what makes the move survive a reload —
+        // and reloads happen on the next save.
+        if let Some((dragged, target, after)) = reorder_drop.take() {
+            let paths: Vec<PathBuf> = self
+                .vault
+                .section_pages(&nb_name, &cur_sec)
+                .iter()
+                .map(|i| self.vault.pages[*i].path.clone())
+                .collect();
+            let next = page_drop_order(&paths, &dragged, &target, after);
+            if next != paths {
+                for (k, p) in next.iter().enumerate() {
+                    let _ = Ops::set_order(p, (k + 1) as f32);
+                }
+                self.vault.reload();
+                // the open page's number changed under it, so the buffer's copy would undo the move
+                if let Some(i) = self.page.clone().and_then(|p| self.vault.page_index(&p)) {
+                    self.order = self.vault.pages[i].order;
+                }
+            }
         }
         if let Some((path, needle, line)) = land {
             // F3 repeats what was typed in the page filter, not the line the hit sat on
@@ -4895,6 +5131,7 @@ impl NoteCraft {
                 query: q,
                 sel: 0,
                 focus: true,
+                settled: false,
             });
         }
         if let Some(p) = open {
@@ -5146,13 +5383,14 @@ impl NoteCraft {
                     ui.vertical(|ui| {
                 ui.set_max_width(column);
                 // ------- title
+                let title_scale = self.note_scale();
                 let title_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.title)
                         .id(egui::Id::new("title"))
                         // the note's own face, not the chrome face: the title and the body are one
                         // page, and a serif body under a geometric sans title read as two. It also
                         // follows the Display menu's text-size step, because it is note text.
-                        .font(theme::title_font_scaled(self.note_text.scale()))
+                        .font(theme::title_font_scaled(title_scale))
                         .frame(false)
                         .hint_text("Untitled page")
                         .desired_width(ui.available_width()),
@@ -5189,7 +5427,8 @@ impl NoteCraft {
                     self.read_body(ui);
                     self.backlinks_block(ui);
                 } else {
-                    // edit_doc draws the block itself, at the foot of the note
+                    // edit_doc draws the block itself, just above its click-room (which would
+                    // otherwise take all the height that is left and push it out of the clip)
                     self.edit_doc(ui);
                 }
 
@@ -5273,7 +5512,7 @@ impl NoteCraft {
             format!("Linked from · {}", rows.len())
         };
         theme::section_label(ui, &head, &t);
-        let size = 14.0 * self.note_text.scale();
+        let size = 14.0 * self.note_scale();
         for (path, title, nb, sec) in rows {
             ui.horizontal(|ui| {
                 let resp = ui.add(
@@ -5939,6 +6178,18 @@ impl NoteCraft {
         // stretched width and came out ~70 pt wider than the pictures above it.
         let column_w = ui.available_width();
         self.note_col = Some(ui.max_rect());
+        // A caret asked for before this frame (a picture was just inserted, Enter was pressed on one,
+        // or the page was clicked under the note): claimed before any block draws, so the first
+        // keystroke lands in it instead of being a frame late.
+        if let Some((bi, at)) = self.pending_caret.take() {
+            if bi < self.doc.blocks.len() {
+                claim_caret(ui.ctx(), bi, at);
+                self.caret = Some((bi, at));
+                self.selected_block = Some(bi);
+                self.selected_image = None;
+                self.mark = None;
+            }
+        }
         let mut changed = false;
         let mut cmd: Option<Edit> = None;
         // a table row/column command from a cell's menu: block, and what to do to its grid
@@ -5964,6 +6215,9 @@ impl NoteCraft {
         let mut move_block: Option<(usize, i32)> = None;
         let mut drop_block: Option<usize> = None;
         let mut toggle_todo: Option<usize> = None;
+        // Enter on a selected picture, or a click in the empty page under the note: the line to write
+        // in is made (or found) after the loop
+        let mut write_under: Option<usize> = None;
         // Enter / Backspace at a block edge are document operations, settled after the loop
         let mut join_block: Option<usize> = None;
         // Delete at the end of a block: the same join, taking the block below into this one
@@ -6320,6 +6574,24 @@ impl NoteCraft {
                     }
                     if hresp.clicked() || resp.clicked() {
                         self.selected_image = Some(i);
+                        // The picture is what is selected now: the caret in some paragraph above is
+                        // not, and leaving it focused made Enter a split of that paragraph.
+                        ui.ctx().memory_mut(|m| m.stop_text_input());
+                    }
+                    // Enter (or ↓) on a selected picture: the line under it, ready to write in.
+                    // A picture holds no caret, so without this the keyboard had no way past one —
+                    // the only way under it was blank lines above and the caption's ↑.
+                    if self.selected_image == Some(i)
+                        && self.img_move.is_none()
+                        && ui.ctx().memory(|m| m.focused().is_none())
+                    {
+                        let asked = ui.input_mut(|inp| {
+                            inp.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                || inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                        });
+                        if asked {
+                            write_under = Some(i);
+                        }
                     }
                     // A drag that is not on the corner grip is the picture being taken somewhere:
                     // the gesture that means "give this to another app", and the one the drop-target
@@ -6650,7 +6922,7 @@ impl NoteCraft {
                     .clone()
                     .unwrap_or_else(|| doc::Table::new(doc::Table::DEFAULT_COLS));
                 let cols = grid.cols().max(1);
-                let size = block_size(doc::Kind::Para) * self.note_text.scale() * 0.95;
+                let size = block_size(doc::Kind::Para) * self.note_scale() * 0.95;
                 let mut edited = false;
                 ui.horizontal_top(|ui| {
                     ui.add_space(GUTTER - 10.0);
@@ -6762,7 +7034,7 @@ impl NoteCraft {
                 continue;
             }
             // ---------------- a text block
-            let size = block_size(kind) * self.note_text.scale();
+            let size = block_size(kind) * self.note_scale();
             let runs = self.doc.blocks[i].runs.clone();
             let mut buf: String = self.doc.blocks[i].text();
             let old = buf.clone();
@@ -7620,15 +7892,34 @@ impl NoteCraft {
                     egui::Align2::LEFT_TOP,
                     "start typing — right-click for headings, lists, a picture",
                     FontId::new(
-                        block_size(doc::Kind::Para) * self.note_text.scale() * 0.86,
+                        block_size(doc::Kind::Para) * self.note_scale() * 0.86,
                         theme::note_fam(theme::F_REG),
                     ),
                     t.ghost,
                 );
             }
         }
-        // this frame's line map, for the status bar and the rail (they draw after the note)
+        // The foot of the note: the pages that name this one. Drawn *before* the click-room below,
+        // which takes whatever height is left — after it there would be no room left and the block
+        // would sit under the clip.
         self.backlinks_block(ui);
+        // Under the last block the rest of the page is dead space. A click there means "write here",
+        // the gesture every editor answers: the caret goes to the end of the last line when that line
+        // can take words, or to a new line under the last block when it cannot (a picture at the foot
+        // of the note). It is drawn as part of the note so the page does not end in a hard edge, and
+        // it only exists under the last block — a click can never split anything or land on words.
+        if !self.doc.blocks.is_empty() {
+            let last = self.doc.blocks.len() - 1;
+            let room = (ui.clip_rect().bottom() - ui.cursor().top()).max(60.0);
+            let (_, sresp) = ui.allocate_exact_size(Vec2::new(column_w, room), Sense::click());
+            if sresp.hovered() && self.resizing.is_none() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            }
+            if sresp.clicked() && self.img_move.is_none() && self.resizing.is_none() {
+                write_under = Some(last);
+            }
+        }
+        // this frame's line map, for the status bar and the rail (they draw after the note)
         self.block_tops = tops;
         self.heading_tops = heads;
         self.caption_rows = rows;
@@ -8033,6 +8324,18 @@ impl NoteCraft {
                 }
             }
         }
+        if let Some(after) = write_under {
+            // a click in the empty page under the note means the end of the last line when that line
+            // takes words, and a new line under whatever is there when it does not (a picture)
+            let end_of_last = self
+                .doc
+                .blocks
+                .get(after)
+                .filter(|b| joins_words(b.kind))
+                .map(|b| (after, doc::run_len(&b.runs)));
+            let (bi, at) = end_of_last.unwrap_or_else(|| self.line_under(after));
+            self.pending_caret = Some((bi, at));
+        }
         if let Some(i) = join_block {
             if i > 0 && i < self.doc.blocks.len() {
                 self.last_sel.clear();
@@ -8123,13 +8426,7 @@ impl NoteCraft {
         if let Some((bi, at)) = caret_to {
             // claim the caret before the block is drawn next frame (egui reads text events only
             // while a widget has focus, so a request made after it drew arrives a frame late)
-            let id = egui::Id::new(("block", bi));
-            ui.ctx().memory_mut(|m| m.request_focus(id));
-            let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                egui::text::CCursor::new(at),
-            )));
-            st.store(ui.ctx(), id);
+            claim_caret(ui.ctx(), bi, at);
         }
 
         // A picture dropped, pasted or snipped into the page is appended at the end, so the note
@@ -8689,6 +8986,42 @@ impl NoteCraft {
         )
     }
 
+    /// The line to write in directly under block `after`, with the caret in it.
+    ///
+    /// A picture, an attachment, a rule or a table holds no caret: a note that ended with one (or had
+    /// one just under the words being written) had nowhere to type, and the only way to get words
+    /// under it was to make blank lines above the picture and push it up with the caption's ↑. When
+    /// the block below can already take words it is used as it stands — the caret goes to its start —
+    /// so nothing is added to a note that did not need it.
+    ///
+    /// Returns `(index, char)` for the caller to claim through `pending_caret`.
+    fn line_under(&mut self, after: usize) -> (usize, usize) {
+        let below = after + 1;
+        if let Some(b) = self.doc.blocks.get(below) {
+            if joins_words(b.kind) {
+                return (below, 0);
+            }
+        }
+        self.snapshot();
+        self.doc
+            .blocks
+            .insert(below.min(self.doc.blocks.len()), doc::Block::new(doc::Kind::Para));
+        self.body = doc::to_markdown(&self.doc);
+        self.mark_dirty();
+        self.save();
+        (below, 0)
+    }
+
+    /// Whether an insert should move the window to where it landed.
+    ///
+    /// A drop has a place — the pointer — and the pointer is on screen, so the window must stay
+    /// exactly where it was; centring the landing block threw a scrolled page a screenful away
+    /// from the hand. Only an insert with **no** place (a paste that lands at the end of the page,
+    /// the toolbar's file chooser) can land out of sight, and only that one is brought into view.
+    fn insert_needs_scrolling(at: Option<DropPlace>) -> bool {
+        at.is_none()
+    }
+
     /// Put the blocks for `snippets` where the caller asked: between the two halves of the paragraph
     /// it was dropped into, after the block it was dropped under, or at the end when there is no
     /// position at all (the toolbar's file chooser, a paste with no pointer).
@@ -8712,6 +9045,9 @@ impl NoteCraft {
         if incoming.is_empty() {
             return None;
         }
+        let inserted = incoming.len();
+        // Decided before `at` is consumed, and by a rule of its own so it can be tested.
+        let scroll_to_landing = Self::insert_needs_scrolling(at);
         self.snapshot();
         let first = match at {
             Some(DropPlace { split: Some((bi, idx)), .. }) if bi < self.doc.blocks.len() => {
@@ -8737,6 +9073,22 @@ impl NoteCraft {
                 at
             }
         };
+        // What was just put in cannot hold a caret (a picture, an attachment, a rule, a table), and
+        // nothing under it can either: the reader had nowhere to type, so the only way to write under
+        // the picture was to make blank lines above it and push it up. Give them the line they were
+        // about to write in — an empty paragraph inside this same undo step, which exports as nothing,
+        // so a page file never gains a stray blank line.
+        let last = first + inserted.saturating_sub(1);
+        let mut caret = None;
+        if needs_line_under(&self.doc.blocks, last) {
+            self.doc
+                .blocks
+                .insert(last + 1, doc::Block::new(doc::Kind::Para));
+            caret = Some((last + 1, 0));
+            self.selected_image = None;
+            self.selected_block = Some(last + 1);
+        }
+        self.pending_caret = caret;
         self.body = doc::to_markdown(&self.doc);
         self.mark_dirty();
         let saved = self.save();
@@ -8747,8 +9099,16 @@ impl NoteCraft {
             self.page.as_ref().map(|p| p.display().to_string()),
             self.dirty
         ));
-        // bring the landing point into view without throwing the reader to the foot of the page
-        self.scroll_to_block = Some(first);
+        // Bring an insert with no place into view: a paste that lands at the end of the page put
+        // the new blocks off screen, and nothing else moved the window. A *drop* has a place —
+        // the pointer, which is on screen by definition — so the window must not move: scrolling
+        // to the landing block centred it, and on a note scrolled to a picture that threw the page
+        // a screenful away from where the hand let go (the report: "the whole page scrolls when I
+        // let go"). The blocks below the drop shift down by the picture's own height; the drop
+        // point stays where it was put.
+        if scroll_to_landing {
+            self.scroll_to_block = Some(first);
+        }
         Some(first)
     }
 
@@ -9154,7 +9514,7 @@ impl NoteCraft {
             if matches!(kind, doc::Kind::Heading(_)) {
                 heads.push(line_top);
             }
-            let size = block_size(kind) * self.note_text.scale();
+            let size = block_size(kind) * self.note_scale();
             match kind {
                 doc::Kind::File => {
                     let b = &self.doc.blocks[i];
@@ -10049,7 +10409,7 @@ impl NoteCraft {
         // was found on, and walking "the rest of this line" is not what the reader asked for.
         let query = pal.query.trim().to_owned();
 
-        egui::Window::new("palette")
+        let shown = egui::Window::new("palette")
             .title_bar(false)
             .resizable(false)
             .collapsible(false)
@@ -10150,6 +10510,27 @@ impl NoteCraft {
                     }
                 }
             });
+
+        // The palette is a window, not a menu, so it never went away on its own: the search box's
+        // popup outlived every click around it while AI, Display and Export closed like menus do.
+        // It now goes the same way — any click outside it (or any click at all once the pointer has
+        // left the window), on a frame after the one that opened it.
+        if let Some(inner) = &shown {
+            let rect = inner.response.rect.expand(3.0);
+            if pal.settled {
+                let away = ctx.input(|i| {
+                    i.pointer.any_click()
+                        && i.pointer
+                            .interact_pos()
+                            .is_none_or(|p| !rect.contains(p))
+                });
+                if away {
+                    close = true;
+                }
+            } else {
+                pal.settled = true;
+            }
+        }
 
         if let Some(a) = run {
             match a {
@@ -11462,6 +11843,66 @@ impl NoteCraft {
     }
 }
 
+    /// The window's own frame, now that the compositor draws none: a 1 px edge and the eight resize
+    /// bands, in the foreground layer at the end of the frame.
+    ///
+    /// A frameless window has no edge to grab, so without the bands it cannot be resized at all; each
+    /// needs its own `Id`, and they are registered after everything else or a widget under the edge
+    /// eats the drag. A maximized window has no edge either, so it gets neither.
+fn window_frame(ctx: &egui::Context, t: &Theme) {
+        let screen = ctx.content_rect();
+        let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+        if !maximized {
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("window_edge"),
+            ))
+            .rect_stroke(
+                screen,
+                CornerRadius::ZERO,
+                egui::Stroke::new(1.0_f32, t.border),
+                StrokeKind::Inside,
+            );
+        }
+        if maximized {
+            return;
+        }
+        use egui::viewport::ResizeDirection as Dir;
+        use egui::CursorIcon;
+        const E: f32 = 6.0;
+        const C: f32 = 12.0;
+        let (l, top, r, b) = (screen.left(), screen.top(), screen.right(), screen.bottom());
+        let bands: [(Dir, egui::Rect, CursorIcon); 8] = [
+            (Dir::NorthWest, egui::Rect::from_min_max(egui::pos2(l, top), egui::pos2(l + C, top + C)), CursorIcon::ResizeNwSe),
+            (Dir::NorthEast, egui::Rect::from_min_max(egui::pos2(r - C, top), egui::pos2(r, top + C)), CursorIcon::ResizeNeSw),
+            (Dir::SouthWest, egui::Rect::from_min_max(egui::pos2(l, b - C), egui::pos2(l + C, b)), CursorIcon::ResizeNeSw),
+            (Dir::SouthEast, egui::Rect::from_min_max(egui::pos2(r - C, b - C), egui::pos2(r, b)), CursorIcon::ResizeNwSe),
+            (Dir::North, egui::Rect::from_min_max(egui::pos2(l + C, top), egui::pos2(r - C, top + E)), CursorIcon::ResizeVertical),
+            (Dir::South, egui::Rect::from_min_max(egui::pos2(l + C, b - E), egui::pos2(r - C, b)), CursorIcon::ResizeVertical),
+            (Dir::West, egui::Rect::from_min_max(egui::pos2(l, top + C), egui::pos2(l + E, b - C)), CursorIcon::ResizeHorizontal),
+            (Dir::East, egui::Rect::from_min_max(egui::pos2(r - E, top + C), egui::pos2(r, b - C)), CursorIcon::ResizeHorizontal),
+        ];
+        let mut resize: Option<Dir> = None;
+        egui::Area::new(egui::Id::new("window_resize"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::Pos2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                for (i, (dir, rect, cursor)) in bands.iter().enumerate() {
+                    let resp = ui.interact(*rect, egui::Id::new(("window_edge", i)), Sense::drag());
+                    if resp.hovered() || resp.dragged() {
+                        ui.ctx().set_cursor_icon(*cursor);
+                    }
+                    if resp.drag_started() {
+                        resize = Some(*dir);
+                    }
+                }
+            });
+        if let Some(dir) = resize {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        }
+    }
+
 impl eframe::App for NoteCraft {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Added feature: *Check for updates…* — the worker thread's answer lands here. The
@@ -11539,17 +11980,15 @@ impl eframe::App for NoteCraft {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(want_title.clone()));
             self.title_sent = want_title;
         }
+        // Ctrl+wheel first: it changes both columns' type, and both are drawn this frame
+        self.wheel_zoom(ctx);
+        theme::set_panel_zoom(self.panel_zoom);
         self.top_bar(ctx);
         self.status_bar(ctx);
-        if self.rail_open {
+        if self.rail_open || self.pages_open {
             self.left_rail(ctx);
         } else {
-            self.panel_handle(ctx, "rail_handle", true, "open the notebooks panel (Ctrl+1)");
-        }
-        if self.pages_open {
-            self.page_panel(ctx);
-        } else {
-            self.panel_handle(ctx, "pages_handle", false, "open the chapter's pages (Ctrl+2)");
+            self.panel_handle(ctx, "rail_handle", true, "open the notebooks, chapters and pages panel (Ctrl+1)");
         }
         self.find_keys(ctx);
         self.central(ctx);
@@ -11561,6 +12000,9 @@ impl eframe::App for NoteCraft {
         self.trash_dialog(ctx);
         self.glyph_picker(ctx);
         self.palette(ctx);
+        // Last, and in the foreground layer: the frame's edge and its eight resize bands have to be
+        // above everything a panel drew, or a widget under the edge takes the drag.
+        window_frame(ctx, &self.theme);
         // A finished check or download is only noticed on a frame, and the window otherwise
         // sleeps until the next input: while a job is running, ask for the next frame so the
         // reply is picked up within a tenth of a second. This sits at the end of the frame on
@@ -12186,6 +12628,35 @@ fn step_row<T: Copy + PartialEq>(
 /// Width of a menu row's leading label, so the controls beside it line up between rows (`highlight`
 /// and `size` sit one above the other).
 const ROW_LABEL_W: f32 = 64.0;
+
+/// Put the caret at `at` in block `bi`, before that block draws this frame.
+///
+/// egui reads text events only while a widget has focus, and focus requested after a `TextEdit` drew
+/// arrives a frame too late — so a caret asked for by a key, a drop or a click has to be claimed here,
+/// ahead of the editor.
+fn claim_caret(ctx: &egui::Context, bi: usize, at: usize) {
+    let id = egui::Id::new(("block", bi));
+    ctx.memory_mut(|m| m.request_focus(id));
+    let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+        egui::text::CCursor::new(at),
+    )));
+    st.store(ctx, id);
+}
+
+/// Whether block `last` left the note nowhere to type: it holds no caret (a picture, an attachment, a
+/// rule, a table) and neither does the block under it, so a line has to be made before the reader can
+/// carry on writing. One rule, asked by a dropped picture and by Enter on one.
+fn needs_line_under(blocks: &[doc::Block], last: usize) -> bool {
+    blocks
+        .get(last)
+        .map(|b| !joins_words(b.kind))
+        .unwrap_or(false)
+        && !blocks
+            .get(last + 1)
+            .map(|b| joins_words(b.kind))
+            .unwrap_or(false)
+}
 
 /// Whether a block holds words that can be fused with a neighbour's: the kinds Delete and Backspace
 /// join. A picture, a rule and a table are blocks in their own right — a join over one of them would
@@ -12987,6 +13458,13 @@ fn text_w(ui: &egui::Ui, text: &str, size: f32, mono: bool) -> f32 {
     })
 }
 
+/// The clock's own type size, used for *both* measuring the slot and drawing the label.
+///
+/// These were 10.5 and 11.0: the slot was measured a half point smaller than the words it had to
+/// hold, so the label was always a few pixels short and `.truncate()` ate its trailing ` · ` — the
+/// status bar read `16:09…`. One constant makes the two halves unable to disagree.
+const CLOCK_SIZE: f32 = 11.0;
+
 /// The clock's own width, measured from the string it will draw this frame. Giving the date a slot
 /// of its measured width is what stops it wrapping: a label in an `add_sized` box wraps inside the
 /// box, and a two-line clock in a 26 pt bar prints over the panel edge.
@@ -12994,7 +13472,7 @@ fn clock_slot_w(ui: &egui::Ui) -> f32 {
     text_w(
         ui,
         &format!("{} · ", clock_label(chrono::Local::now())),
-        10.5,
+        CLOCK_SIZE,
         true,
     ) + 2.0
 }
@@ -13209,7 +13687,7 @@ fn meta_galley(
     max_w: f32,
     t: &Theme,
 ) -> std::sync::Arc<egui::Galley> {
-    let font = FontId::new(11.0, theme::fam(theme::F_REG));
+    let font = FontId::new(10.5 * theme::panel_zoom(), theme::fam(theme::F_REG));
     let build = |s: &str, mark: Option<(usize, usize)>| {
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = f32::INFINITY;
@@ -13276,7 +13754,7 @@ fn title_galley(
         title,
         0.0,
         egui::TextFormat {
-            font_id: FontId::new(15.5, theme::fam(theme::F_SEMI)),
+            font_id: FontId::new(12.5 * theme::panel_zoom(), theme::fam(theme::F_REG)),
             color,
             ..Default::default()
         },
@@ -13304,7 +13782,7 @@ fn page_row(
         Some(ui.fonts_mut(|f| {
             f.layout_no_wrap(
                 badge.to_owned(),
-                FontId::new(10.0, theme::fam(theme::F_MONO)),
+                FontId::new(10.0 * theme::panel_zoom(), theme::fam(theme::F_MONO)),
                 t.accent,
             )
         }))
@@ -13339,8 +13817,11 @@ fn page_row(
     let title_h = title_g.size().y;
     let meta_h = meta_g.size().y;
     // The row is as tall as what it holds: one wrapped title is 48 pt, two are 67.
+    // the galleys are already at the panel's zoom; the padding around them takes the same factor,
+    // so a zoomed row grows evenly (5/3/5 at 100 %)
+    let z = theme::panel_zoom();
     let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(width, 6.0 + title_h + 4.0 + meta_h + 6.0),
+        Vec2::new(width, 5.0 * z + title_h + 3.0 * z + meta_h + 5.0 * z),
         // Dragging must be a sense this widget has, or `dnd_set_drag_payload` never fires. A
         // press that does not move is still a click, so opening a page is unchanged.
         Sense::click_and_drag(),
@@ -13362,8 +13843,8 @@ fn page_row(
         }
     }
     let x = rect.min.x + pad;
-    let title_top = rect.min.y + 6.0;
-    let meta_top = title_top + title_h + 4.0;
+    let title_top = rect.min.y + 5.0 * z;
+    let meta_top = title_top + title_h + 3.0 * z;
     ui.painter().galley(egui::pos2(x, title_top), title_g, title_color);
     ui.painter().galley(egui::pos2(x, meta_top), meta_g, t.faint);
     if let Some(g) = &badge_g {
@@ -13553,6 +14034,17 @@ struct State {
     rail_open: Option<bool>,
     #[serde(default)]
     pages_open: Option<bool>,
+    /// The three section folds of the one panel. Absent means open, as an older state file expects.
+    #[serde(default)]
+    rail_fold_notebooks: Option<bool>,
+    #[serde(default)]
+    rail_fold_chapters: Option<bool>,
+    #[serde(default)]
+    rail_fold_pages: Option<bool>,
+    #[serde(default)]
+    panel_zoom: Option<f32>,
+    #[serde(default)]
+    note_zoom: Option<f32>,
     /// Column two's shape (`hierarchy` / `flat`) and the flat list's order (`name` / `date`, plus
     /// whether it is reversed). Absent means the hierarchy, as every older state file expects.
     #[serde(default)]
@@ -13644,6 +14136,11 @@ fn save_state(app: &NoteCraft) {
         ),
         rail_open: Some(app.rail_open),
         pages_open: Some(app.pages_open),
+        rail_fold_notebooks: Some(app.nb_folded),
+        rail_fold_chapters: Some(app.sec_folded),
+        rail_fold_pages: Some(app.pages_folded),
+        panel_zoom: Some(app.panel_zoom),
+        note_zoom: Some(app.note_zoom),
         page_list: Some(app.page_list.id().to_string()),
         page_sort: Some(app.page_sort.id().to_string()),
         page_sort_rev: Some(app.page_sort_rev),
@@ -13799,7 +14296,9 @@ mod tests_page_list {
         assert_eq!(titles(&v, &work), vec!["budget", "zeta"]);
         let personal = flat_page_order(&v, PageSort::Name, false, Some("Personal"));
         assert_eq!(titles(&v, &personal), vec!["alpha"]);
+        // a notebook nobody wrote in is an empty list, not a full one
         assert!(flat_page_order(&v, PageSort::Name, false, Some("Inbox")).is_empty());
+        // no notebook ticked: everything, as before
         assert_eq!(flat_page_order(&v, PageSort::Name, false, None).len(), 3);
     }
 
@@ -13959,7 +14458,11 @@ mod tests_display {
     #[test]
     fn large_text_is_bigger_than_medium() {
         assert!(NoteTextSize::Large.scale() > NoteTextSize::Medium.scale());
-        assert_eq!(NoteTextSize::Medium.scale(), 1.0);
+        assert!(NoteTextSize::Medium.scale() > NoteTextSize::Small.scale());
+        // every Display step is a notch above the matching word step, never equal to it
+        assert!(NoteTextSize::Small.scale() > crate::doc::size_scale(-1));
+        assert!(NoteTextSize::Medium.scale() > crate::doc::size_scale(0));
+        assert!(NoteTextSize::Large.scale() > crate::doc::size_scale(1));
     }
 
     #[test]
@@ -14141,6 +14644,45 @@ mod drop_place_tests {
 }
 
 #[cfg(test)]
+mod tests_lines_under {
+    use super::*;
+
+    fn kinds(ks: &[doc::Kind]) -> Vec<doc::Block> {
+        ks.iter().map(|k| doc::Block::new(*k)).collect()
+    }
+
+    /// A picture at the end of a note has nowhere to type under it, and a picture with a paragraph
+    /// under it does — that is the whole rule the editor asks before it makes a line.
+    #[test]
+    fn a_picture_with_nothing_typeable_under_it_needs_a_line() {
+        let para = doc::Kind::Para;
+        let pic = doc::Kind::Image;
+        // picture last: a line has to be made
+        assert!(needs_line_under(&kinds(&[para, pic]), 1));
+        // picture, then a paragraph: Enter there just moves into it
+        assert!(!needs_line_under(&kinds(&[pic, para]), 0));
+        // two pictures in a row: still nowhere to type under the lower one
+        assert!(needs_line_under(&kinds(&[pic, pic]), 1));
+        // an attachment card and a rule are the same as a picture
+        assert!(needs_line_under(&kinds(&[doc::Kind::File]), 0));
+        assert!(needs_line_under(&kinds(&[doc::Kind::Rule]), 0));
+        // text never asks for a line under it, and neither does a block that is not there
+        assert!(!needs_line_under(&kinds(&[para]), 0));
+        assert!(!needs_line_under(&kinds(&[para]), 4));
+    }
+
+    /// The empty line a picture leaves behind must not reach the page file: `to_markdown` skips an
+    /// empty paragraph, so "insert a picture, keep writing" cannot add a stray blank line.
+    #[test]
+    fn the_line_made_under_a_picture_exports_as_nothing() {
+        let mut d = doc::from_markdown("words\n\n![a picture](assets/x.png)\n");
+        assert_eq!(d.blocks.len(), 2);
+        d.blocks.push(doc::Block::new(doc::Kind::Para));
+        assert_eq!(doc::to_markdown(&d).trim_end(), "words\n![a picture](assets/x.png)");
+    }
+}
+
+#[cfg(test)]
 mod tests_dropped {
     use super::*;
 
@@ -14173,5 +14715,24 @@ mod tests_dropped {
         for p in &paths {
             let _ = std::fs::remove_file(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_drop_scroll {
+    use super::*;
+
+    #[test]
+    fn a_drop_never_moves_the_window() {
+        // The report: dragging a picture into a scrolled note threw the page away when the hand
+        // let go — the landing block was centred with `scroll_to_rect(Align::Center)`. A drop has
+        // a place (the pointer, on screen by definition), so it must not scroll at all; the blocks
+        // below it move down by the picture's own height and nothing else changes.
+        assert!(!NoteCraft::insert_needs_scrolling(Some(DropPlace { after: 6, split: None })));
+        assert!(!NoteCraft::insert_needs_scrolling(Some(DropPlace { after: 5, split: Some((5, 98)) })));
+        assert!(!NoteCraft::insert_needs_scrolling(Some(DropPlace { after: 0, split: None })));
+        // An insert with no place — a paste that lands at the end of the page, the toolbar's file
+        // chooser — can land out of sight, and only that one is brought into view.
+        assert!(NoteCraft::insert_needs_scrolling(None));
     }
 }

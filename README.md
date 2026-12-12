@@ -68,11 +68,14 @@ NOTECRAFT_VAULT=~/Sync/Notes notecraft
   sha256 before the running binary is replaced, and the window comes back on the new build with
   the open note saved. This is the only request the app makes. (`NOTECRAFT_UPDATE_ENDPOINT`
   points the check at another address, for testing.)
-- **Notebooks → chapters → pages**, with drag-free reordering, rename, duplicate, and a trash you
-  can restore from. The page column has two shapes: **Chapters** (the default — the chapter list, then
-  the pages of the ticked one) and **All pages** (every page in the ticked notebook in one flat list, sorted by
-  name A–Z/Z–A, creation date, or last-changed date, each newest or oldest first). Click a chip at
-  the top of the column to switch; the choice is remembered.
+- **Notebooks → chapters → pages in one column**, with drag-to-reorder, rename, duplicate, and a
+  trash you can restore from. The three lists are the three sections of one panel, each folding away
+  on its own header and each remembered folded — notebooks at the top (with `+ Notebook`), their
+  chapters under it (with `+ Chapter`), and the pages of the ticked chapter at the foot (with
+  `+ Page`). A folded header still says what is inside it: `Notebooks : Personal`. The pages list has
+  two shapes: **This chapter** (the default) and **All pages** (every page in the ticked notebook in
+  one flat list, sorted by name A–Z/Z–A, creation date, or last-changed date, each newest or oldest
+  first). Click a chip in the Pages section to switch; the choice is remembered.
 - **A real editor** — headings, quotes, code blocks, todos, images, bold/italic/strikethrough/code
   on any range, text size, due dates, tags. Formatting lives in the `.note` document beside the
   page; the `.md` stays valid, readable markdown.
@@ -112,9 +115,11 @@ NOTECRAFT_VAULT=~/Sync/Notes notecraft
   DeepSeek, LM Studio, llama.cpp's server, vLLM…): *AI → Model settings*. Nothing is configured
   for you and nothing is sent anywhere until you name a server.
 - **Spellcheck** with British and American dictionaries, per page.
-- **Five themes** (`Ctrl+Shift+T`): Void, Ember, Slate, Paper, and **WordCraft** — Word's layout, done
-  natively: three strips (title, menu line, command row), a contextual ribbon that changes with the
-  tab, and the note drawn as a white page with Carlito type.
+- **Eight themes** (`Ctrl+Shift+T`): the default pair **Dolphin** / **Dolphin Light** (the slate
+  palette and Noto Sans type of DolphinCraft, the suite's file manager), plus Nova, Void, Ember,
+  Slate, Paper, and **WordCraft** — Word's layout, done natively: two strips (the tab strip, which is
+  also the window's title bar, then the command row), a contextual ribbon that changes with the tab,
+  and the note drawn as a white page with Carlito type.
 - **Export** to a self-contained HTML file, a PDF, plain text, or markdown to the clipboard.
 - **A small CLI** for scripts and hotkeys (see below).
 
@@ -133,7 +138,8 @@ NOTECRAFT_VAULT=~/Sync/Notes notecraft
 | `F3` / `Shift+F3` | next / previous match in the open page |
 | `Ctrl+S` | save now (it also autosaves) |
 | `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) | undo / redo |
-| `Ctrl+1` / `Ctrl+2` | fold the notebook rail / the page list |
+| `Ctrl+1` / `Ctrl+2` | fold the side panel (notebooks, chapters and pages in one column) |
+| `Ctrl` + wheel | over the panel: zoom its text (80–160 %); over the note: zoom the note's text around the S/M/L step |
 | `Ctrl+V` | paste an image or files from the clipboard |
 | `Ctrl+Shift+V` | paste an image as a new block |
 | `Ctrl+Shift+S` / `Ctrl+Shift+A` / `Ctrl+Shift+C` | snip the screen / annotate / crop a picture |

@@ -45,6 +45,19 @@ const CARLITO: [(&str, &[u8]); 4] = [
     ("Carlito Semi", CARLITO_BOLD),
     ("Carlito Bold", CARLITO_BOLD),
 ];
+/// Noto Sans: the neutral UI sans the rest of the Craft suite is set in (DolphinCraft reads the same
+/// family off the system font path). Bundled here so the binary carries its own type on a machine
+/// without it. Three cuts — regular, medium, bold — so `F_SEMI` points at bold rather than shipping a
+/// fourth file that differs from bold by one weight step nobody sees at 13 pt.
+const NOTO_REG: &[u8] = include_bytes!("../assets/NotoSans-Regular.ttf");
+const NOTO_MED: &[u8] = include_bytes!("../assets/NotoSans-Medium.ttf");
+const NOTO_BOLD: &[u8] = include_bytes!("../assets/NotoSans-Bold.ttf");
+const NOTO: [(&str, &[u8]); 4] = [
+    ("Noto Reg", NOTO_REG),
+    ("Noto Med", NOTO_MED),
+    ("Noto Semi", NOTO_BOLD),
+    ("Noto Bold", NOTO_BOLD),
+];
 
 pub const F_REG: &str = "Reg";
 pub const F_MED: &str = "Med";
@@ -59,10 +72,12 @@ pub const F_MONO: &str = "Mono";
 // exactly what the first two-row pass looked like. Sizes and gaps live here so a theme can change
 // colours but never the rhythm of the bar.
 
-/// Height of the title row (wordmark, breadcrumb, search, theme switch).
-pub const BAR_ROW1_H: f32 = 32.0;
-/// Height of the tab strip under it.
-pub const BAR_TABS_H: f32 = 26.0;
+/// Height of the identity row — the one strip that carries the window's name, its three views and
+/// the commands that are not a view (DolphinCraft's tab strip, with NoteCraft's own tabs in it). Its
+/// height is also the tab's: a plate runs from `TAB_TOP` under this row's top edge down to its floor.
+pub const BAR_ROW1_H: f32 = 34.0;
+/// Air above a tab's plate. The plate is flush with the row's floor: that is where its accent line is.
+pub const TAB_TOP: f32 = 2.0;
 /// Height of the ribbon content row: one row of controls plus their captions, with 2 pt of air
 /// under the captions so they do not sit on the band's own edge.
 pub const BAR_CONTENT_H: f32 = 46.0;
@@ -110,12 +125,14 @@ pub fn raw(name: &str) -> FontFamily {
 }
 
 /// The chrome face a theme wears. WordCraft's is Carlito — the free Calibri-metric sans — so the
-/// ribbon, the panels and the status bar read like the word processor it is modelled on; every
-/// other theme keeps the house face, Chakra Petch.
+/// ribbon, the panels and the status bar read like the word processor it is modelled on. The Dolphin
+/// pair wears Noto Sans, the neutral UI sans of the rest of the Craft suite (DolphinCraft's own face),
+/// and the remaining themes keep the house face, Chakra Petch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ChromeFace {
     Chakra,
     Carlito,
+    Noto,
 }
 
 impl ChromeFace {
@@ -124,6 +141,24 @@ impl ChromeFace {
         match self {
             ChromeFace::Chakra => HOUSE,
             ChromeFace::Carlito => CARLITO,
+            ChromeFace::Noto => NOTO,
+        }
+    }
+
+    /// The process-wide switch's value: `0` is the house face.
+    fn code(self) -> usize {
+        match self {
+            ChromeFace::Chakra => 0,
+            ChromeFace::Carlito => 1,
+            ChromeFace::Noto => 2,
+        }
+    }
+
+    fn from_code(n: usize) -> Self {
+        match n {
+            1 => ChromeFace::Carlito,
+            2 => ChromeFace::Noto,
+            _ => ChromeFace::Chakra,
         }
     }
 }
@@ -133,18 +168,11 @@ impl ChromeFace {
 static CHROME_FACE: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_chrome_face(face: ChromeFace) {
-    CHROME_FACE.store(
-        if face == ChromeFace::Carlito { 1 } else { 0 },
-        Ordering::Relaxed,
-    );
+    CHROME_FACE.store(face.code(), Ordering::Relaxed);
 }
 
 pub fn chrome_face() -> ChromeFace {
-    if CHROME_FACE.load(Ordering::Relaxed) == 1 {
-        ChromeFace::Carlito
-    } else {
-        ChromeFace::Chakra
-    }
+    ChromeFace::from_code(CHROME_FACE.load(Ordering::Relaxed))
 }
 
 /// The chrome family for a role. Code keeps JetBrains Mono in every theme — `fam(F_MONO)` must not
@@ -420,14 +448,6 @@ fn font_definitions() -> egui::FontDefinitions {
     add("notosym2", NOTO_SYMBOLS2);
     add("notosym", NOTO_SYMBOLS);
     add("dejavu", DEJAVU);
-    // both chrome faces, whichever one a theme happens to wear: a theme switch must never land on a
-    // family the atlas has not bound (the note-face loop below covers them too; re-binding the same
-    // key to the same bytes is a no-op and keeps this independent of NOTE_FONTS' contents)
-    for face in [ChromeFace::Chakra, ChromeFace::Carlito] {
-        for (key, bytes) in face.families() {
-            add(key, bytes);
-        }
-    }
 
     // Keep egui's emoji/symbol faces as the tail of the fallback chain so glyphs outside a note font
     // (arrows, ticks, box drawing) still rasterize instead of showing tofu; the house regular sits in
@@ -456,6 +476,23 @@ fn font_definitions() -> egui::FontDefinitions {
             list.extend(fallback.iter().map(|s| s.to_string()));
             // `raw`, not `fam`: the chrome switch may be on Carlito by the time this runs, and a
             // family's own name is exactly what it is being bound to here.
+            fonts.families.insert(raw(key), list);
+        }
+    }
+
+    // Every chrome face, whichever one a theme happens to wear: a theme switch must never land on a
+    // family the atlas has not bound. Chakra and Carlito are bound again here (both are also note
+    // faces, so the loop above already did it) — re-binding a key to the same bytes is a no-op, and
+    // Noto Sans is *only* a chrome face, so without this the Dolphin themes panic on their first
+    // frame with `FontFamily::Name("Noto Bold") is not bound`.
+    for face in [ChromeFace::Chakra, ChromeFace::Carlito, ChromeFace::Noto] {
+        for (key, bytes) in face.families() {
+            add(key, bytes);
+            let mut list = vec![key.to_owned()];
+            if key != F_REG {
+                list.push(F_REG.to_owned());
+            }
+            list.extend(fallback.iter().map(|s| s.to_string()));
             fonts.families.insert(raw(key), list);
         }
     }
@@ -554,9 +591,79 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// Dolphin — the palette of DolphinCraft, the file manager this suite draws on: a slate ladder of
+/// four flat surfaces (view → panel → ribbon band → well) under one blue accent, and nothing else.
+/// Every value is that window's measured token, not a derivation: `view_bg`, `panel_bg`,
+/// `toolbar_bg`, `separator`, `accent`, `text`, `text_dim`, `text_faint`. `faint` is a step brighter
+/// than DolphinCraft's, because here it also has to read on `card`, which that window has no token
+/// for. `code_bg` is a well *above* the canvas — on a near-black background a darker panel vanishes
+/// (the palette test holds it at 1.25:1 either way).
+pub const DOLPHIN: Theme = Theme {
+    id: "dolphin",
+    label: "Dolphin",
+    dark: true,
+    bg: rgb(35, 38, 41),
+    panel: rgb(43, 47, 51),
+    panel2: rgb(49, 54, 59),
+    card: rgb(50, 55, 60),
+    card_hover: rgb(62, 69, 76),
+    border: rgb(53, 59, 64),
+    text: rgb(239, 240, 241),
+    dim: rgb(160, 168, 174),
+    faint: rgb(152, 160, 167),
+    ghost: rgb(96, 104, 112),
+    accent: rgb(61, 174, 233),
+    accent2: rgb(76, 148, 201),
+    heading: rgb(255, 255, 255),
+    code_bg: rgb(56, 62, 68),
+    done: rgb(104, 196, 142),
+    warn: rgb(226, 180, 90),
+    danger: rgb(232, 122, 118),
+    marks: MARKS,
+    mark_ink: MARK_INK,
+    chrome: ChromeFace::Noto,
+    sheet: false,
+    radius: 6,
+    default_note: NoteFont::Inter,
+};
+
+/// Dolphin Light — the same window with its light palette: paper view, the panel and the toolbar a
+/// measured step further down, ink a tinted near-black and the accent dropped in lightness until the
+/// ring clears 3:1 on white. The accent is two levels under DolphinCraft's own `(27,110,158)`: a tag
+/// chip paints its colour at 14 % behind its own words, and the brighter blue measured 4.47:1 on
+/// that wash — under AA, which `tests_light` refuses to ship.
+pub const DOLPHIN_LIGHT: Theme = Theme {
+    id: "dolphin-light",
+    label: "Dolphin Light",
+    dark: false,
+    bg: rgb(251, 252, 253),
+    panel: rgb(238, 242, 245),
+    panel2: rgb(230, 235, 240),
+    card: rgb(232, 237, 242),
+    card_hover: rgb(219, 226, 233),
+    border: rgb(214, 221, 228),
+    text: rgb(26, 29, 32),
+    dim: rgb(86, 94, 100),
+    faint: rgb(98, 107, 115),
+    ghost: rgb(150, 158, 166),
+    accent: rgb(24, 104, 152),
+    accent2: rgb(40, 108, 156),
+    heading: rgb(10, 12, 14),
+    code_bg: rgb(216, 222, 229),
+    done: rgb(32, 110, 66),
+    warn: rgb(122, 84, 10),
+    danger: rgb(168, 48, 38),
+    marks: MARKS,
+    mark_ink: MARK_INK,
+    chrome: ChromeFace::Noto,
+    sheet: false,
+    radius: 6,
+    default_note: NoteFont::Inter,
+};
+
 /// Nova — v2's own look: a deeper, calmer canvas than Void, layered slate surfaces, a soft
-/// periwinkle accent and a lilac second accent. The corner radius is deliberately larger than the
-/// 1.x themes so cards and rows read as soft panels rather than boxes.
+/// periwinkle accent and a lilac second accent. (Its corner radius is 6 like the rest of the house
+/// since the Dolphin restyle: a card at 12 beside a 6 pt Dolphin panel read as two apps.)
 pub const NOVA: Theme = Theme {
     id: "nova",
     label: "Nova",
@@ -611,7 +718,7 @@ pub const VOID: Theme = Theme {
     mark_ink: MARK_INK,
     chrome: ChromeFace::Chakra,
     sheet: false,
-    radius: 8,
+    radius: 6,
     default_note: NoteFont::House,
 };
 
@@ -640,7 +747,7 @@ pub const EMBER: Theme = Theme {
     mark_ink: MARK_INK,
     chrome: ChromeFace::Chakra,
     sheet: false,
-    radius: 8,
+    radius: 6,
     default_note: NoteFont::House,
 };
 
@@ -669,7 +776,7 @@ pub const SLATE: Theme = Theme {
     mark_ink: MARK_INK,
     chrome: ChromeFace::Chakra,
     sheet: false,
-    radius: 8,
+    radius: 6,
     default_note: NoteFont::House,
 };
 
@@ -706,7 +813,7 @@ pub const PAPER: Theme = Theme {
     mark_ink: MARK_INK,
     chrome: ChromeFace::Chakra,
     sheet: false,
-    radius: 8,
+    radius: 6,
     default_note: NoteFont::House,
 };
 
@@ -743,8 +850,23 @@ pub const WORDCRAFT: Theme = Theme {
     default_note: NoteFont::Carlito,
 };
 
-pub fn themes() -> [Theme; 6] {
-    [NOVA, VOID, EMBER, SLATE, PAPER, WORDCRAFT]
+pub fn themes() -> [Theme; 8] {
+    [
+        DOLPHIN,
+        DOLPHIN_LIGHT,
+        NOVA,
+        VOID,
+        EMBER,
+        SLATE,
+        PAPER,
+        WORDCRAFT,
+    ]
+}
+
+/// The theme a profile with no `state.json` (or one written by a build that knew fewer themes) opens
+/// in. Dolphin is the Craft-suite look and the default; a saved choice always wins over it.
+pub fn default_theme() -> &'static str {
+    DOLPHIN.id
 }
 
 impl Theme {
@@ -775,9 +897,11 @@ pub fn apply(ctx: &egui::Context, t: &Theme) {
     v.panel_fill = t.panel;
     v.window_fill = t.card;
     v.window_stroke = Stroke::new(1.0_f32, t.border);
-    // Round for the house themes, near-square for WordCraft, whose ribbon buttons have a 2–3 pt cut
-    v.window_corner_radius = CornerRadius::same(t.radius + 8);
-    v.menu_corner_radius = CornerRadius::same(t.radius + 4);
+    // A 6 pt corner on the house themes and 4 on WordCraft's ribbon: the Dolphin window's own radius,
+    // which is what a floating panel and a menu wear too — the pair of +8/+4 that used to sit here
+    // made every popup rounder than the window it belonged to.
+    v.window_corner_radius = CornerRadius::same(t.radius);
+    v.menu_corner_radius = CornerRadius::same(t.radius);
     // A softer, deeper lift than 1.x: two layers would be better still, but one generous blur
     // reads as a floating window without the hard cut a tight shadow leaves under the title bar.
     v.window_shadow = Shadow {
@@ -815,6 +939,12 @@ pub fn apply(ctx: &egui::Context, t: &Theme) {
     v.widgets.noninteractive = wv(t.panel, t.panel, t.text);
     v.widgets.inactive = wv(t.card, t.card, t.text);
     v.widgets.hovered = wv(t.card_hover, t.card_hover, t.heading);
+    // A flat button: DolphinCraft's buttons are a fill with no outline, and the border every widget
+    // carried here was what made a toolbar read as a row of boxes instead of a row of controls. A
+    // hovered one keeps its hairline so the pointer target has an edge.
+    v.widgets.inactive.bg_stroke = Stroke::NONE;
+    v.widgets.open = wv(t.card_hover, t.card_hover, t.heading);
+    v.widgets.open.bg_stroke = Stroke::NONE;
     // A pressed widget is a filled accent chip with the page colour as its label. On a dark theme
     // the accent is softened to 85 % so it does not glare; on a light theme that alpha only washes
     // the fill toward white and drops the label to ~4.3:1, so the accent stays at full strength.
@@ -824,28 +954,35 @@ pub fn apply(ctx: &egui::Context, t: &Theme) {
         t.accent
     };
     v.widgets.active = wv(active_fill, active_fill, t.bg);
-    v.widgets.open = wv(t.card_hover, t.card_hover, t.heading);
 
     style.visuals = v;
     // A ribbon is denser than the house bar: WordCraft's small radius is also its density switch.
     let dense = t.radius <= 4;
+    // The house rhythm is DolphinCraft's: 6 × 4 between items, 7 × 3 inside a button, a 24 pt hit
+    // target. NoteCraft used 9 × 8 and 32 × 28, which is why the same bar read as twice the height of
+    // the file manager's for the same words.
     style.spacing.item_spacing = if dense {
         Vec2::new(7.0, 5.0)
     } else {
-        Vec2::new(9.0, 8.0)
+        Vec2::new(6.0, 4.0)
     };
     style.spacing.button_padding = if dense {
         Vec2::new(9.0, 3.0)
     } else {
-        Vec2::new(11.0, 6.0)
+        Vec2::new(7.0, 3.0)
     };
-    style.spacing.window_margin = Margin::same(14);
+    style.spacing.window_margin = Margin::same(10);
     style.spacing.indent = 16.0;
-    style.spacing.interact_size = Vec2::new(32.0, 28.0);
+    style.spacing.interact_size = Vec2::new(24.0, 24.0);
+    // Floating, not troughed: the handle is the only thing drawn, so it stays visible on every
+    // surface without inventing a trough token the palette does not have (a solid bar paints its
+    // trough with `extreme_bg_color`, which here is the code panel's well).
     style.spacing.scroll.floating = true;
-    style.spacing.scroll.bar_width = 8.0;
+    style.spacing.scroll.bar_width = 10.0;
     style.spacing.scroll.bar_inner_margin = 2.0;
-    style.spacing.scroll.bar_outer_margin = 6.0;
+    style.spacing.scroll.bar_outer_margin = 4.0;
+    // A handle you can take hold of in a 60-page chapter.
+    style.spacing.scroll.handle_min_length = 28.0;
     style.animation_time = 0.14;
     style.wrap_mode = Some(egui::TextWrapMode::Wrap);
 
@@ -855,22 +992,25 @@ pub fn apply(ctx: &egui::Context, t: &Theme) {
             ts.insert(TextStyle::Name($name.into()), FontId::new($size, fam($fam)));
         };
     }
-    ts.insert(TextStyle::Heading, FontId::new(24.0, fam(F_BOLD)));
-    ts.insert(TextStyle::Body, FontId::new(15.5, fam(F_REG)));
-    ts.insert(TextStyle::Button, FontId::new(14.5, fam(F_MED)));
-    ts.insert(TextStyle::Small, FontId::new(12.5, fam(F_REG)));
-    ts.insert(TextStyle::Monospace, FontId::new(13.5, fam(F_MONO)));
+    // DolphinCraft's type scale: 15.5 heading, 13 body and button, 11 small, 12 mono. The note's own
+    // text is not set from these (the editor and read mode lay it out through `block_size`), so the
+    // chrome compacts to the file manager's rhythm while a note keeps its reading size.
+    ts.insert(TextStyle::Heading, FontId::new(15.5, fam(F_SEMI)));
+    ts.insert(TextStyle::Body, FontId::new(13.0, fam(F_REG)));
+    ts.insert(TextStyle::Button, FontId::new(13.0, fam(F_MED)));
+    ts.insert(TextStyle::Small, FontId::new(11.0, fam(F_REG)));
+    ts.insert(TextStyle::Monospace, FontId::new(12.0, fam(F_MONO)));
     // The page title is the one line that must be in the note's own face: it used to take the chrome
     // face, so a note set in Literata opened under a Chakra Petch title — two voices on one page, and
     // the mismatch was the first thing you saw. `title_font` is the single definition, so the style
     // and the TextEdit that draws the title can never disagree.
     ts.insert(TextStyle::Name("Title".into()), title_font());
-    ins!("H1", 23.0, F_BOLD);
-    ins!("H2", 19.0, F_SEMI);
-    ins!("H3", 16.5, F_SEMI);
-    ins!("Label", 12.0, F_MED);
-    ins!("Tiny", 11.0, F_MED);
-    ins!("MonoSmall", 12.0, F_MONO);
+    ins!("H1", 20.0, F_BOLD);
+    ins!("H2", 17.0, F_SEMI);
+    ins!("H3", 15.0, F_SEMI);
+    ins!("Label", 11.0, F_MED);
+    ins!("Tiny", 10.0, F_MED);
+    ins!("MonoSmall", 11.0, F_MONO);
     style.text_styles = ts;
 
     ctx.set_style(style);
@@ -947,9 +1087,15 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32, t: &Theme) -> Response {
 /// 26 pt bar it would sit in, so this one is built for the line: same pill, smaller type and
 /// padding.
 pub fn chip_small(ui: &mut Ui, text: &str, color: Color32, t: &Theme) -> Response {
-    let font = FontId::new(10.5, fam(F_MED));
+    chip_small_scaled(ui, text, color, 1.0, t)
+}
+
+/// The same chip at the side panel's zoom, so the chips inside a zoomed column grow with the rows
+/// around them instead of staying at 10.5 pt in a 20 pt world.
+pub fn chip_small_scaled(ui: &mut Ui, text: &str, color: Color32, scale: f32, t: &Theme) -> Response {
+    let font = FontId::new(10.5 * scale, fam(F_MED));
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), color));
-    let pad = Vec2::new(6.0, 1.0);
+    let pad = Vec2::new(6.0 * scale, 1.0 * scale);
     let size = galley.size() + pad * 2.0;
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
@@ -1022,11 +1168,18 @@ pub fn chip_strong(ui: &mut Ui, text: &str, color: Color32, t: &Theme) -> Respon
 
 /// Small square icon button drawn from a unicode glyph.
 pub fn icon_button(ui: &mut Ui, glyph: &str, tip: &str, t: &Theme) -> Response {
+    icon_button_sized(ui, glyph, tip, 32.0, t)
+}
+
+/// The same button at another size. A 32 pt box inside a 24 pt section head made the head row 32 pt
+/// tall, so one folded section sat 41 pt from the next while the others sat 33 — the row had grown to
+/// fit its button. The fold arrow is 22 pt, which leaves the head at its own height.
+pub fn icon_button_sized(ui: &mut Ui, glyph: &str, tip: &str, size: f32, t: &Theme) -> Response {
     debug_assert!(
         ICON_GLYPHS.contains(glyph),
         "glyph {glyph:?} has no face in the bundled fonts — it will render as a tofu box"
     );
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let p = ui.painter();
     if resp.hovered() {
         p.rect_filled(rect, CornerRadius::same(t.radius), t.card_hover);
@@ -1036,7 +1189,7 @@ pub fn icon_button(ui: &mut Ui, glyph: &str, tip: &str, t: &Theme) -> Response {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         glyph,
-        FontId::new(15.0, fam(F_MED)),
+        FontId::new((size * 0.47).clamp(11.0, 15.0), fam(F_MED)),
         color,
     );
     resp.on_hover_text(tip)
@@ -1168,14 +1321,17 @@ pub fn rail_row(
 ) -> Response {
     let width = ui.available_width();
     let badge_g = badge.map(|b| {
-        ui.fonts_mut(|f| f.layout_no_wrap(b, FontId::new(11.0, fam(F_MONO)), t.faint))
+        ui.fonts_mut(|f| f.layout_no_wrap(b, FontId::new(11.0 * panel_zoom(), fam(F_MONO)), t.faint))
     });
     let badge_w = badge_g.as_ref().map(|g| g.size().x + 10.0).unwrap_or(0.0);
-    let (size, weight) = match tier {
-        RailTier::Notebook => (16.5, F_BOLD),
-        RailTier::Chapter => (14.5, F_SEMI),
-        RailTier::Action => (13.5, F_MED),
-    };
+    // One size and one weight for every row in the rail — DolphinCraft's Shortcuts list: a row is
+    // `proportional(12.5)` in the regular cut, and the *tier* is told by colour and by the 8 pt indent
+    // a chapter carries, never by a bigger or a bolder name. At 16.5 bold a notebook name wrapped into
+    // three lines and the rail read as a menu rather than as a list of places. `panel_zoom` is the
+    // person's own Ctrl+wheel, and it multiplies the size, the indent and the row's padding together,
+    // so a zoomed rail grows evenly instead of growing its text inside a fixed row.
+    let zoom = panel_zoom();
+    let (size, weight) = (12.5 * zoom, F_REG);
     let text_color = if selected {
         t.heading
     } else {
@@ -1186,7 +1342,7 @@ pub fn rail_row(
         }
     };
     let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = (width - 18.0 - indent - badge_w).max(24.0);
+    job.wrap.max_width = (width - 18.0 * zoom - indent - badge_w).max(24.0);
     job.wrap.break_anywhere = false;
     job.append(
         label,
@@ -1205,7 +1361,9 @@ pub fn rail_row(
         .first()
         .map(|r| r.height())
         .unwrap_or(text_h);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, text_h + 12.0), Sense::click());
+    // 26 pt for a single line, as a shortcut row is: the 12.5 pt face measures ~15.5, so the padding is
+    // 10 and a wrapped name grows the row instead of shrinking the name.
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, text_h + 10.0 * zoom), Sense::click());
     {
         let p = ui.painter();
         if selected {
@@ -1223,15 +1381,15 @@ pub fn rail_row(
         }
     }
     let text_color = if selected { t.heading } else { text_color };
-    let at = egui::pos2(rect.min.x + 10.0 + indent, rect.center().y - text_h / 2.0);
+    let at = egui::pos2(rect.min.x + 10.0 * zoom + indent, rect.center().y - text_h / 2.0);
     ui.painter().galley(at, galley, text_color);
     if let Some(g) = badge_g {
         // Level with the *first* line, not the middle of the block: beside a four-line notebook name a
         // centred count floats away from the name it belongs to.
         ui.painter().galley(
             egui::pos2(
-                rect.max.x - g.size().x - 8.0,
-                rect.min.y + 6.0 + (first_line - g.size().y) * 0.5,
+                rect.max.x - g.size().x - 8.0 * zoom,
+                rect.min.y + 6.0 * zoom + (first_line - g.size().y) * 0.5,
             ),
             g,
             t.faint,
@@ -1243,6 +1401,158 @@ pub fn rail_row(
     resp
 }
 
+thread_local! {
+    /// The side panel's own zoom, set once per frame by the window (`Ctrl` + wheel over the panel).
+    /// It is a thread-local rather than a field on every `Ui` because the panel's type is drawn by
+    /// plain functions — `rail_row`, `section_head`, `page_row` — and threading a scale through each
+    /// signature would put the number in thirty call sites to serve one control.
+    static PANEL_ZOOM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+pub fn set_panel_zoom(z: f32) {
+    PANEL_ZOOM.with(|c| c.set(z.clamp(PANEL_ZOOM_MIN, PANEL_ZOOM_MAX)));
+}
+
+pub fn panel_zoom() -> f32 {
+    PANEL_ZOOM.with(|c| c.get())
+}
+
+/// The panel's text can be drawn from 80 % to 160 % of its 12.5 pt base: below 80 % the 12.5 pt rows
+/// stop being legible at one glance, and above 160 % the 300 pt column holds three words a row.
+pub const PANEL_ZOOM_MIN: f32 = 0.8;
+pub const PANEL_ZOOM_MAX: f32 = 1.6;
+
+/// The fold arrow of a collapsible section: two segments meeting at a point, pointing down when the
+/// section is open and right when it is folded. Painted, like every other mark in the chrome — the
+/// bundled faces carry no `▸` or `▾`, and a tofu box where a fold arrow belongs is the one thing a
+/// person reads as a bug.
+pub fn chevron(painter: &egui::Painter, rect: egui::Rect, open: bool, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.28;
+    let st = Stroke::new(1.6_f32, color);
+    if open {
+        painter.line_segment(
+            [egui::pos2(c.x - s, c.y - s * 0.5), egui::pos2(c.x, c.y + s * 0.5)],
+            st,
+        );
+        painter.line_segment(
+            [egui::pos2(c.x, c.y + s * 0.5), egui::pos2(c.x + s, c.y - s * 0.5)],
+            st,
+        );
+    } else {
+        painter.line_segment(
+            [egui::pos2(c.x - s * 0.5, c.y - s), egui::pos2(c.x + s * 0.5, c.y)],
+            st,
+        );
+        painter.line_segment(
+            [egui::pos2(c.x + s * 0.5, c.y), egui::pos2(c.x - s * 0.5, c.y + s)],
+            st,
+        );
+    }
+}
+
+/// The head of a collapsible section: a fold arrow, the name in the same 10.5 pt regular the plain
+/// heading uses, and the whole row as the target (DolphinCraft's "Shortcuts" heading, which is what a
+/// list of places should fold like).
+///
+/// **Folded, the row says what is inside it** — `Notebooks : Personal` — because a closed section that
+/// only names the list makes the person open it to find out what they picked. `value` is the chosen
+/// element, drawn after a faint colon in the brighter ink; pass `None` to show the name alone (which
+/// is what an open section does: the choice is right there under it). `right_reserve` is the width to
+/// keep clear at the right end for a control the caller draws in the same row.
+pub fn section_head(
+    ui: &mut Ui,
+    text: &str,
+    value: Option<&str>,
+    open: bool,
+    right_reserve: f32,
+    t: &Theme,
+) -> Response {
+    let zoom = panel_zoom();
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0 * zoom), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(1.0, 1.0)),
+            CornerRadius::same(3),
+            t.card_hover,
+        );
+    }
+    chevron(
+        ui.painter(),
+        egui::Rect::from_center_size(
+            egui::Pos2::new(rect.left() + 8.0 * zoom, rect.center().y),
+            Vec2::splat(13.0 * zoom),
+        ),
+        open,
+        if resp.hovered() { t.text } else { t.dim },
+    );
+    // 11.5 pt, and the value a step brighter: a foldable head is a control, not a caption, and at
+    // 10.5 dim it read as the quietest thing in a column it governs.
+    let font = FontId::new(11.5 * zoom, fam(F_REG));
+    let x = rect.left() + 19.0 * zoom;
+    ui.painter().text(
+        egui::Pos2::new(x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        font.clone(),
+        t.dim,
+    );
+    if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
+        let name_w = ui
+            .painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), t.dim)
+            .size()
+            .x;
+        let colon_x = x + name_w + 3.0 * zoom;
+        ui.painter().text(
+            egui::Pos2::new(colon_x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            ":",
+            font.clone(),
+            t.faint,
+        );
+        let value_x = colon_x + 8.0 * zoom;
+        // the name is cut, not allowed to run over the control at the right end or off the panel
+        let room = (rect.right() - right_reserve - value_x).max(12.0);
+        let shown = fit_to_width(ui, v, &font, room);
+        ui.painter().text(
+            egui::Pos2::new(value_x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            shown,
+            font,
+            t.text,
+        );
+    }
+    resp
+}
+
+/// `s`, cut with an ellipsis until it measures inside `max_w` — the same "never run under the next
+/// control" rule the rest of the chrome follows. A handful of characters is cut at a time because the
+/// cost of a miss is another layout pass, and these rows are the shortest strings in the window.
+fn fit_to_width(ui: &Ui, s: &str, font: &FontId, max_w: f32) -> String {
+    let width = |txt: &str| {
+        ui.painter()
+            .layout_no_wrap(txt.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    };
+    if width(s) <= max_w {
+        return s.to_owned();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut keep = chars.len();
+    while keep > 1 {
+        keep -= 1;
+        let mut cut: String = chars[..keep].iter().collect();
+        cut.push('…');
+        if width(&cut) <= max_w {
+            return cut;
+        }
+    }
+    "…".to_owned()
+}
+
 /// A small header above a group of rows — `Notebooks`, `Chapters`, `Pages`, `Commands`.
 ///
 /// It is set exactly like the small labels in the Display menu (`row_label`, `menu_fonts`): JetBrains
@@ -1252,11 +1562,13 @@ pub fn rail_row(
 /// it said `note font` in mono. The uppercase and the tracking are gone with the face: tracking a
 /// monospaced font only adds gaps to spacing that is already even.
 pub fn section_label(ui: &mut Ui, text: &str, t: &Theme) {
+    // A heading, not a title: 10.5 pt in the regular cut, the size and weight DolphinCraft gives the
+    // "Shortcuts" heading over the same kind of list.
     ui.add_space(4.0);
     ui.label(
         egui::RichText::new(text)
-            .family(fam(F_MED))
-            .size(11.5)
+            .family(fam(F_REG))
+            .size(10.5)
             .color(t.dim),
     );
 }
@@ -1675,36 +1987,49 @@ pub fn segment_button(ui: &mut Ui, label: &str, active: bool, t: &Theme) -> Resp
     resp
 }
 
-/// A ribbon tab: the label, and — when it is the one you are on — a painted accent underline along
-/// the bottom of the tab, which is how Word says "you are here". No fill on the active tab: the
-/// underline is the mark, and a tinted box would read as a button sitting in a row of tabs.
+/// A tab in the identity row: DolphinCraft's tab, not Word's menu label.
+///
+/// The plate starts `TAB_TOP` under the row's top edge and runs **down to the row's floor**, so the
+/// tab rises out of the strip it sits in — that flush bottom edge is the whole difference between a
+/// tab and a button, and a label floating at the row's centre reads as a button. The tab that is up
+/// wears `card_hover` (a step above the strip) and its label is `t.text` — the strip's own white, not
+/// the accent — *and* the blue rule along its floor. Hover is the same plate dimmer, and an idle tab
+/// is the strip itself with no plate at all.
+///
+/// `height` is the row's height: the plate's own height is `height - TAB_TOP`, so a caller passes
+/// `BAR_ROW1_H` and cannot get the arithmetic wrong.
 pub fn ribbon_tab(ui: &mut Ui, label: &str, active: bool, t: &Theme, height: f32) -> Response {
-    // A menu label is a name, not a caption: one step up from the ribbon's own labels and set in
-    // the bold face, which is what WordCraft's menu line is. `BAR_FONT + 1.0` here matches the
-    // ribbon buttons, so the two rows read as one bar.
-    let font = FontId::new(BAR_FONT + 1.0, fam(F_BOLD));
+    // One weight for both states, and the regular cut: DolphinCraft sets its tab labels in
+    // `proportional(12.5)` — the same voice as the window's name — and tells a tab apart by its plate,
+    // its white label and the blue rule under it, never by weight.
+    let font = FontId::new(BAR_FONT + 1.0, fam(F_REG));
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), t.text));
-    // the same 10 pt side padding a painted button uses, so the tab strip's first label lines up
-    // with the ribbon's first label instead of starting 4 pt further right
+    // the same 10 pt side padding a painted button uses, so the strip's first label lines up with
+    // the ribbon's first label instead of starting 4 pt further right
     let size = Vec2::new(galley.size().x + 20.0, height);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
-    if resp.hovered() && !active {
-        p.rect_filled(
-            rect,
-            CornerRadius {
-                nw: t.radius,
-                ne: t.radius,
-                sw: 0,
-                se: 0,
-            },
-            t.card_hover,
-        );
+    let plate = egui::Rect::from_min_max(
+        egui::Pos2::new(rect.min.x, rect.min.y + TAB_TOP),
+        rect.max,
+    );
+    // The top corners only: a tab's bottom edge belongs to the strip's floor.
+    let corners = CornerRadius {
+        nw: t.radius,
+        ne: t.radius,
+        sw: 0,
+        se: 0,
+    };
+    if active {
+        p.rect_filled(plate, corners, t.card_hover);
+    } else if resp.hovered() {
+        p.rect_filled(plate, corners, t.card);
     }
-    // WordCraft marks the current tab with the accent colour *and* the underline; only the underline
-    // made it read as a hover state rather than a tab.
+    // DolphinCraft's three signals, in this order of strength: the raised plate, the label in the
+    // strip's white (`t.text`, not the accent), and the blue rule along the floor of the plate. The
+    // accent on the label as well made the tab read as a link.
     let color = if active {
-        t.accent
+        t.text
     } else if resp.hovered() {
         t.text
     } else {
@@ -1714,14 +2039,14 @@ pub fn ribbon_tab(ui: &mut Ui, label: &str, active: bool, t: &Theme, height: f32
     p.galley(
         egui::Pos2::new(
             rect.center().x - g.size().x * 0.5,
-            rect.center().y - g.size().y * 0.5,
+            plate.center().y - g.size().y * 0.5,
         ),
         g,
         color,
     );
     if active {
-        // the mark runs along the band's bottom edge, which is where Word puts it: the tab is as
-        // tall as the ribbon, so the underline lands under the label and not through the middle
+        // the rule sits on the floor of the plate, which is the floor of the row: from there the band
+        // under it starts, exactly as DolphinCraft's active tab is underlined along the strip.
         p.rect_filled(
             egui::Rect::from_min_size(
                 egui::Pos2::new(rect.min.x, rect.max.y - 2.25),
@@ -1786,8 +2111,11 @@ pub fn group_rule(ui: &mut Ui, t: &Theme) {
 /// A menu on the ribbon: the same label metrics as a painted button, so "Display" and "Export" sit
 /// in the same voice as "Paste" instead of being the only 14 pt boxes in the band.
 pub fn ribbon_menu(ui: &mut Ui, label: &str, t: &Theme, close_on_click_outside: bool, add: impl FnOnce(&mut Ui)) {
+    // The same size and the same weight as the tabs and the wordmark beside them: DolphinCraft sets
+    // its whole strip in one regular cut at 12.5, and bold at this size made the three of them shout
+    // across it.
     let text = egui::RichText::new(label)
-        .family(fam(F_BOLD))
+        .family(fam(F_REG))
         .size(BAR_FONT + 1.0)
         .color(t.dim);
     let button = egui::Button::new(text).min_size(Vec2::new(0.0, BAR_BTN_H));
@@ -1934,6 +2262,79 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
 pub fn over(fg: Color32, alpha: f32, bg: Color32) -> Color32 {
     let mix = |f: u8, b: u8| (f as f32 * alpha + b as f32 * (1.0 - alpha)).round() as u8;
     Color32::from_rgb(mix(fg.r(), bg.r()), mix(fg.g(), bg.g()), mix(fg.b(), bg.b()))
+}
+
+/// The plate under the close button while the pointer is on it: DolphinCraft's measured danger fill,
+/// (170, 68, 62), the same in every theme and in both light modes — a white mark sits on it, and a
+/// theme's own `danger` is an ink meant for text on a panel, which at this size reads as a pale wash.
+pub const CLOSE_HOVER_FILL: Color32 = Color32::from_rgb(170, 68, 62);
+
+/// The window's own three marks: minimize, maximize (or restore), close.
+///
+/// Painted rather than set in a font, for the same reason every other bar mark is: the bundled faces
+/// carry no `–` or `□`, and a tofu box in the window's corner is the one place a missing glyph would
+/// be impossible to miss. `m` is the glyph's name — `"minimize"`, `"maximize"`, `"restore"`, `"close"`.
+pub fn window_glyph(painter: &egui::Painter, rect: egui::Rect, m: &str, tint: Color32) {
+    // DolphinCraft's own geometry, mark for mark: the glyph is a fraction of the button it sits in
+    // (`min(w, h) * 0.26`) and its stroke is 1.7 at every size, so the three marks in the corner read
+    // at the same weight as the ones in the tab strip of the app next door.
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.26;
+    let st = Stroke::new(1.7_f32, tint);
+    match m {
+        "minimize" => {
+            painter.line_segment(
+                [egui::pos2(c.x - s * 0.7, c.y), egui::pos2(c.x + s * 0.7, c.y)],
+                st,
+            );
+        }
+        "maximize" => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(c, Vec2::splat(s * 1.5)),
+                CornerRadius::same(1),
+                st,
+                StrokeKind::Inside,
+            );
+        }
+        // two overlapping outlines, the back one's corner showing through: the shape Windows and KDE
+        // both use, so it is read at a glance and not puzzled over
+        "restore" => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(
+                    egui::pos2(c.x - s * 0.65, c.y - s * 0.65),
+                    egui::pos2(c.x + s * 0.45, c.y + s * 0.45),
+                ),
+                CornerRadius::same(1),
+                st,
+                StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                egui::Rect::from_min_max(
+                    egui::pos2(c.x - s * 0.15, c.y - s * 0.15),
+                    egui::pos2(c.x + s * 0.65, c.y + s * 0.65),
+                ),
+                CornerRadius::same(1),
+                st,
+                StrokeKind::Inside,
+            );
+        }
+        _ => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - s * 0.6, c.y - s * 0.6),
+                    egui::pos2(c.x + s * 0.6, c.y + s * 0.6),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + s * 0.6, c.y - s * 0.6),
+                    egui::pos2(c.x - s * 0.6, c.y + s * 0.6),
+                ],
+                st,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
